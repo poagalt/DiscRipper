@@ -35,8 +35,8 @@ eject_after = true
 # Open Explorer at the finished rip.
 open_folder = false
 
-# GUI appearance: dark | light. Also on the window's View menu; changing it
-# either way is remembered.
+# GUI appearance: dark | light. Remembered, and it takes effect the next
+# time the window opens.
 theme = "dark"
 
 # one folder for everything, when you would rather not set a place per kind
@@ -48,8 +48,8 @@ out_dir = ""
 
 # keep a small always-on-top strip showing the progress bar, so it stays
 # readable while you work in other windows. It reads 'No rip in progress'
-# when nothing is running. Also on the View menu; drag it anywhere,
-# right-click it to hide it.
+# when nothing is running. Also 'Floating strip' on the Rip tab; drag it
+# anywhere, right-click it to hide it.
 mini_monitor = false
 
 # float = a strip lying anywhere on the desktop. taskbar = sized to the
@@ -106,9 +106,9 @@ mini_monitor_top = true
 taskbar_progress = true
 
 # put the window in the notification area as soon as a rip starts, leaving
-# the pinned strip and the tray icon's tooltip to report it. View ->
-# Collapse to the notification area (Ctrl+M) does the same by hand; clicking
-# the icon brings the window back.
+# the pinned strip and the tray icon's tooltip to report it. 'Collapse to
+# the tray' on the Rip tab (Ctrl+M) does the same by hand; clicking the icon
+# brings the window back.
 collapse_on_rip = false
 
 # Master switch for desktop popups. Sounds are separate and keep working
@@ -300,13 +300,13 @@ auto_disc_minutes = 0
 manual_window_minutes = 5
 
 # what happens after every title on a disc has failed, in the order it
-# happens. The default is ffmpeg (mux it with a different muxer - minutes,
-# and it re-reads nothing), then salvage (image the disc and rebuild the
-# film from it), then backup (whole-disc decrypted copy, which is good at
-# BD+ and playlist trouble and no help at all with read errors). "wait" - a
-# pause for a hands-on fix - is available and off, because an unattended run
-# is the common case. Reorder them or take any out; an empty list means stop
-# at the first failure
+# happens. The default is salvage (image the disc and rebuild the film from
+# it), then backup (whole-disc decrypted copy, which is good at BD+ and
+# playlist trouble and no help at all with read errors). "wait" - a pause
+# for a hands-on fix - is available and off, because an unattended run is
+# the common case. Reorder them or take any out; an empty list means stop at
+# the first failure. The rip and auto-rip windows have a list for this under
+# Advanced
 fallback_order = ["salvage", "backup"]
 
 # Write a CSV beside the session log recording, every couple of seconds,
@@ -380,6 +380,9 @@ handbrake = ""
 
 # explicit path, blank = auto-discover
 cyanrip = ""
+
+# explicit path, blank = auto-discover
+tsmuxer = ""
 
 
 [audio]
@@ -861,6 +864,14 @@ film_grain = "auto"
 # video.quality is both the starting point and the ceiling.
 crf_search = true
 
+# When encoding several films, start the next one's preparation - picture
+# check, border scan, quality search - while this one's video is being
+# encoded, and finish this one - audio, mux, checks - while the next one's
+# is. The video encoder is the part that takes the time and there is only
+# one of it, so this keeps it busy instead of idle between films. Off
+# encodes one film at a time from start to end.
+batch_overlap = true
+
 # Whether to judge the encode by eye rather than by a metric. The quality
 # search picks the CRF that scores VMAF 90 or better, and that target is a
 # number from a paper - not your eyes on your screen with your films. 'once'
@@ -928,7 +939,7 @@ crf_sample_seconds = 12
 # not want the same number. 0 = use video.quality for HD as well.
 hd_quality = 19
 
-# Encoder preset for HD sources. Blank = use video.preset. 1080p at 'slow'
+# Encoder preset for HD sources, in place of video.preset. 1080p at 'slow'
 # is hours per film; 'medium' is about twice as fast for very little.
 # one of: ultrafast | superfast | veryfast | faster | fast | medium | slow |
 # slower | veryslow
@@ -955,16 +966,15 @@ screen = "source"
 # away. 'stretch' distorts to fill.
 fit = "pad"
 
-# Audio in the lossy encode. 'copy' keeps the disc's original lossless track
-# (TrueHD/DTS-HD) untouched. 'flac' re-packs it losslessly and comes out
-# SMALLER than the original: measured against a real DTS-HD MA, FLAC was
-# 53.9% of raw PCM where the DTS-HD MA was 90.0%, and both decoded to the
-# same bytes - 0.93 GiB against 1.47 GiB on a 101-minute film, for no change
-# to the audio whatsoever. 'opus' is the aggressive option at about a tenth
-# of that, and is a real trade rather than a free one. Atmos and DTS:X
-# survive 'copy' alone - any decode flattens them, FLAC included.
+# Audio in the lossy encode. 'opus' (the default) keeps it in proportion to
+# the picture - 384k for 5.1, 448k for 7.1 - where a disc's lossless track
+# can be bigger than the whole AV1 video. 'copy' keeps the disc's own track
+# untouched, and only copy keeps Atmos and DTS:X: any decode flattens them.
+# 'flac' re-packs a lossless track losslessly and smaller - measured on a
+# real DTS-HD MA, 0.93 GiB against 1.47 GiB on a 101-minute film, decoding
+# to the same bytes.
 # one of: copy | flac | opus | aac
-acodec = "copy"
+acodec = "opus"
 
 # Bitrate per audio stream, used only when re-encoding audio (ignored when
 # acodec is 'copy').
@@ -1000,6 +1010,46 @@ mode = "iso"
 # image with a mapfile. Off, it is dumped bit-exact, which gives an image
 # with no keys and nothing to resume from.
 salvage_video_discs = true
+
+
+[burn]
+# Where a burn does its work and leaves the disc image. Needs room for the
+# image - up to the size of the disc - plus anything that has to be
+# converted first. The film itself is only ever read.
+out_dir = "~/Videos/Burn"
+
+# auto = Ultra HD Blu-ray for a 4K or HDR film, Blu-ray for anything else.
+# bd = a 1080p disc every Blu-ray player plays, 4K ones included: a 4K
+# picture is brought down to 1080p and an HDR one tone-mapped to SDR. uhd =
+# Ultra HD Blu-ray, which only a 4K Blu-ray player reads.
+format = "auto"
+
+# Which blank the plan aims at when none is in the burner to be asked: 25
+# (one layer), 50 (two), 100 or 128 (BD-R XL, three or four layers). auto =
+# the blank in the drive, or else the smallest disc that holds the film as
+# it is. A film too big for the disc has its picture re-encoded to fit.
+disc = "auto"
+
+# How fast to write, in multiples of 1x Blu-ray. 0 lets the drive and the
+# blank decide. A slower burn is the thing to try when discs come out
+# unreadable.
+# one of: 0 | 2 | 4 | 6 | 8 | 12
+speed = 0
+
+# Read the whole disc back after burning and compare it with the image, byte
+# for byte. Takes about as long as the burn.
+verify = true
+
+# Keep the disc image after a burn that verified, to burn another copy
+# without converting again. An image that did not burn, or did not verify,
+# is always kept.
+keep_image = false
+
+# What encodes a picture that has to be re-encoded. auto = the NVIDIA GPU
+# when there is one, which is many times faster; cpu = x264/x265, slower,
+# two passes. Interlaced output always goes to the processor.
+# one of: auto | gpu | cpu
+encoder = "auto"
 
 
 [alerts]
@@ -1055,10 +1105,29 @@ on_failure = "both"
 # one of: both | sound | notify | none
 on_all_done = "both"
 
-# what to do when the rip stops and waits for you: off | sound | notify |
+# what to do when the rip stops and waits for you: none | sound | notify |
 # both.
-# one of: both | sound | notify | none
 on_needs_answer = "both"
+
+# An address to email while an auto-rip runs, for when it finishes or needs
+# you. Empty sends nothing. It sends from this address, with an app password
+# saved in the auto-rip window.
+email_to = ""
+
+# Email when a disc is done, and when the run is.
+email_on_done = true
+
+# Email when it needs somebody's hands: the drive wedged and needs a replug,
+# a question is waiting, or a rip failed.
+email_on_problem = true
+
+# Send from a different account than the address it goes to. Empty sends
+# from the address itself.
+email_from = ""
+
+# The mail server, as host or host:port. Empty works it out from the sending
+# address (Gmail is smtp.gmail.com:465).
+email_smtp = ""
 
 # periodic 'still going' cue: both | sound | notify | none
 on_progress = "none"

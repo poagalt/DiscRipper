@@ -173,6 +173,7 @@ _LAST_RESTATE = [None]
 # The exclamation mark is deliberate and it is the owner's. Everything else on
 # these surfaces is deliberately flat - this is the one state where nothing
 # whatever will happen until somebody gets up.
+# DRIVE-TUNED(BU40N) DRIVE_WEDGED_MSG: a replug of the bus-powered enclosure is what cleared the deep wedge -> what clears a wedge on this drive (internal SATA: a power cycle). See DRIVE-TUNING.md.
 DRIVE_WEDGED_MSG = ("Drive wedged - nothing will happen until you unplug and "
                     "replug!")
 # The last full payload, so a state change can be pushed while NO read is
@@ -587,20 +588,27 @@ class StagePlan:
         set_step()
 
 
-def step_note():
-    """"step 4 of 6", or "" when the job is not made of numbered steps."""
-    if not JOB.get("steps"):
-        return ""
-    return f"step {JOB.get('step') or 0} of {JOB['steps']}"
-
-
 def job_set(**kw):
     if on_bg_thread():
+        # NOT into JOB, which the rip in the drive owns - but not thrown away
+        # either. A batch encoding in the background is still "file 2 of 3"
+        # with a whole-batch figure, and the window draws both from here.
+        if not current_lane():
+            with _BG_LOCK:
+                _mine()["job"] = dict(_mine().get("job") or {}, **kw)
         return
     JOB.update(kw)
 
 
 def job_reset(number=None):
+    if on_bg_thread():
+        # THE BACKGROUND'S OWN, and only that. This used to fall through to
+        # the JOB below: a batch finishing behind a rip wiped the rip's label,
+        # its languages, its stage plan and its read state, mid-read.
+        with _BG_LOCK:
+            _mine()["job"] = {}
+            _mine()["run"] = None
+        return
     JOB.update({"label": "", "type": "", "size": None, "detail": "",
                 "source": "", "bytes_total": None, "frac": None,
                 "unit": "Disc", "run_done": 0, "run_span": 0,
@@ -609,7 +617,7 @@ def job_reset(number=None):
                 # pickers offer the previous disc's tracks for the next disc
                 "langs": {},
                 "step": 0, "steps": 0, "step_name": "", "doing": "",
-                "step_names": []})
+                "step_names": [], "lanes": {}, "adopted": ""})
     # AND THE READ STATE, for the same reason the languages die here. It is
     # module-level, the GUI is one long-lived process, and nothing cleared it
     # between runs - so a Crazy Rich Asians retry that ended mid-damage left
@@ -620,7 +628,7 @@ def job_reset(number=None):
         JOB["number"] = number
 
 
-def run_progress(frac):
+def run_progress(frac, job=None):
     """How far through the whole run, if the run knows how big it is.
 
     Returns a dict, or None when there is nothing to be sure about - which is
@@ -628,41 +636,50 @@ def run_progress(frac):
     the first one. Making a bar up out of "item 3 of 40" would be worse than
     not having one: it would move in forty equal jumps regardless of whether
     the item in hand is a feature or an episode.
+
+    `job` is whose run: JOB unless told otherwise. The background worker's
+    batch keeps its own in BG_STATE["job"] - see job_set.
     """
-    total = JOB.get("run_total") or 0
+    job = JOB if job is None else job
+    total = job.get("run_total") or 0
     if total <= 0:
         return None
     frac = max(0.0, min(1.0, float(frac or 0.0)))
-    done = (JOB.get("run_done") or 0) + frac * (JOB.get("run_span") or 0)
+    done = (job.get("run_done") or 0) + frac * (job.get("run_span") or 0)
     done = int(max(0, min(total, done)))
     f = done / total
     eta = ""
-    started = JOB.get("run_start") or 0.0
+    started = job.get("run_start") or 0.0
     if started and f > 0.01:
         elapsed = time.time() - started
         eta = human_time(max(0.0, elapsed / f - elapsed))
     return {"frac": f, "done": done, "total": total, "eta": eta}
 
 
-def job_header():
-    """One-line description of the disc currently being ripped."""
+def job_header(job=None):
+    """One-line description of the disc currently being ripped.
+
+    `job` is whose: JOB unless told otherwise - a background batch keeps its
+    own in BG_STATE["job"], and the window describes it with this too.
+    """
+    job = JOB if job is None else job
     bits = []
-    if JOB.get("number"):
-        n = f"{JOB.get('unit') or 'Disc'} #{JOB['number']}"
-        if JOB.get("total"):
-            n += f" of {JOB['total']}"
+    if job.get("number"):
+        n = f"{job.get('unit') or 'Disc'} #{job['number']}"
+        if job.get("total"):
+            n += f" of {job['total']}"
         bits.append(n)
-    if JOB.get("label"):
+    if job.get("label"):
         tdesc = {"audio": "Audio CD", "dvd": "DVD", "bluray": "Blu-ray",
                  "data": "Data disc", "mixed": "Mixed-mode CD"}.get(
-                     JOB.get("type"), JOB.get("type") or "Disc")
-        bits.append(f"{JOB['label']} [{tdesc}]")
-    if JOB.get("size"):
-        bits.append(human_size(JOB["size"]))
-    if JOB.get("detail"):
-        bits.append(JOB["detail"])
-    if JOB.get("source"):
-        bits.append(f"from {JOB['source']}")
+                     job.get("type"), job.get("type") or "Disc")
+        bits.append(f"{job['label']} [{tdesc}]")
+    if job.get("size"):
+        bits.append(human_size(job["size"]))
+    if job.get("detail"):
+        bits.append(job["detail"])
+    if job.get("source"):
+        bits.append(f"from {job['source']}")
     return "  ".join(bits)
 
 
@@ -720,12 +737,17 @@ def portable_mode():
             or (SCRIPT_DIR / "config.toml").exists())
 
 
+def log_dir():
+    """Where the logs go: beside the script when portable, else %APPDATA%."""
+    return (SCRIPT_DIR if portable_mode() else APPDATA_DIR) / "logs"
+
+
 def _log_open():
     global _LOG_FH
     if _LOG_FH is not None:
         return
     try:
-        logdir = (SCRIPT_DIR if portable_mode() else APPDATA_DIR) / "logs"
+        logdir = log_dir()
         logdir.mkdir(parents=True, exist_ok=True)
         name = "discripper-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + ".log"
         _LOG_FH = open(logdir / name, "a", encoding="utf-8")
@@ -1107,6 +1129,7 @@ DEFAULTS = {
         # stop it too - so the extra two passes are only paid on a band that
         # is still giving something back. Worst case is about eight minutes a
         # band, against film that is otherwise written as zeros.
+        # DRIVE-TUNED(BU40N) general.verify_passes: replayed bands still gaining at pass 3 of varied shapes (Justice League) -> per-pass gain on a band this drive fabricated. See DRIVE-TUNING.md.
         "verify_passes": 5,             # re-reads of a band the drive fabricated
         "salvage_segments": True,       # mux around damage a repair cannot fix
         "capture_disc_keys": True,      # grab discatt.dat before ripping a BD
@@ -1171,6 +1194,7 @@ DEFAULTS = {
         "ffprobe": "",
         "handbrake": "",
         "cyanrip": "",
+        "tsmuxer": "",
     },
     "audio": {
         "out_dir": "~/Music/Rips",
@@ -1236,6 +1260,7 @@ DEFAULTS = {
         # half an hour finding out - worth it on an unattended stack.
         "bdj_no_java": "warn",    # warn | skip
         "on_read_errors": "salvage",   # salvage | grind | stop
+        # DRIVE-TUNED(BU40N) video.read_speed_x: speed not the wedge cause (5 crossed-speed trials); LibreDrive lifts the riplock -> speed trials on marginal ground, LibreDrive state. See DRIVE-TUNING.md.
         "read_speed_x": 0,             # 0 = as fast as the drive allows
         # How many reads the drive may REFUSE before the imager stops asking
         # and records the rest as untried. 0 = no limit, which is the right
@@ -1246,6 +1271,7 @@ DEFAULTS = {
         # bad sector, speed crossed between sessions: the first refusal after
         # a replug was survivable at 2x AND at full speed, the second dropped
         # the medium at 2x AND at full speed. A drive like that wants 1.
+        # DRIVE-TUNED(BU40N) video.fight_budget: 2nd refusal after a replug dropped the medium (4 trials, any speed) -> does this drive wedge on repeated refusals. See DRIVE-TUNING.md.
         "fight_budget": 0,
         # HOW HARD THE WHOLE SALVAGE TRIES, in one word. See SALVAGE_EFFORT
         # for what each level sets and why it is only three things.
@@ -1364,6 +1390,7 @@ DEFAULTS = {
         # came to be overridden by a preference for three commits: this was
         # read_block_mb, clamped to a floor of half a megabyte, and
         # cmd_salvage passes it straight into the imager's big_block.
+        # DRIVE-TUNED(BU40N) read_block_sectors: refusals cost 3.64 s under 32 sectors, ~262 s at 32 and up -> refusal cost by request size, ReadFile and SPTI. See DRIVE-TUNING.md.
         "read_block_sectors": 16,
         # read_block_mb WAS HERE, in megabytes, defaulting to 2. It is
         # migrated on load rather than read - see CONVERTED_KEYS - because a
@@ -1434,6 +1461,7 @@ DEFAULTS = {
         #
         # 0 is off. Set it to a size to bring the whole fast_ok /
         # clean_run / read_block_settle machinery back unchanged.
+        # DRIVE-TUNED(BU40N) video.read_block_fast_mb: 0.5-64 MB reads within 1.5% on a clean BD (Cutting Edge) -> interleaved block-size sweep, drive to itself. See DRIVE-TUNING.md.
         "read_block_fast_mb": 0,
         # Consecutive good reads before going back to the fast size. 64 at
         # 2 MB is 128 MB of clean disc - long enough not to bounce in and out
@@ -1481,6 +1509,7 @@ DEFAULTS = {
         # perform one unasked; the DEEP wedge ignores it anyway. See
         # wait_for_drive.
         "unwedge_tray_cycle": False,
+        # DRIVE-TUNED(BU40N) video.slow_on_stall: SET SPEED refused once in error recovery, a 2x cap ignored when accepted -> is a mid-trouble speed cap accepted and obeyed. See DRIVE-TUNING.md.
         "slow_on_stall": False,
         # Speed multiples to fall back through as stalls pile up: the second
         # stall caps at the first number, the third at the second, and so on.
@@ -1564,6 +1593,16 @@ DEFAULTS = {
         # measured, which is minutes rather than the hours a real search would
         # take. video.quality is the starting point and the ceiling.
         "crf_search": True,
+        # A BATCH KEEPS THE ENCODER BUSY. The GPU here has one video encoder
+        # and a 4K encode holds it at 99%, so two films' video passes at once
+        # would share it rather than go faster. Everything else about a film
+        # is the CPU and the disk - the picture check, the border scan, the
+        # quality search's scoring, the audio, the mux, the checks - and on
+        # the dremastered trilogy that was 2m51s before each video pass and
+        # half a minute after it. With this on, the next film is prepared
+        # while this one's video pass runs, and this one is finished while
+        # the next one's runs. Off, one film at a time from start to end.
+        "batch_overlap": True,
         # CALIBRATION. crf_search picks the CRF that hits a metric target, and
         # a metric target is somebody else's opinion about "looks the same" -
         # VMAF 90 is a number from a paper, not from this person's eyes on this
@@ -1613,7 +1652,16 @@ DEFAULTS = {
         "trim_bars": "auto",      # auto | on | off - black borders IN the picture
         "screen": "source",       # source | 16:9 | 4:3 | 21:9 | ... | 1920x1080
         "fit": "pad",             # pad | crop | stretch - how to reconcile them
-        "acodec": "copy",         # copy | flac | opus | aac
+        # OPUS, NOT COPY, since 23 Nov at the owner's direction: "it makes no
+        # sense to compress the video and leave the audio full-quality,
+        # taking up more space than the visuals". MEASURED that day on three
+        # encodes made with copy - the lossless track was the bulk of every
+        # one: Shang-Chi 4.40 GiB of DTS-HD MA 7.1 beside 1.45 GiB of video,
+        # Mary Poppins 3.39 beside 3.29, The Bourne Identity 3.57 beside 1.48.
+        # At opus_bitrate's 448k a 7.1 track of a two-hour film is about
+        # 0.4 GiB. This is the lossy encode only; the remux and the lossless
+        # copy beside it keep the disc's own track, Atmos and all.
+        "acodec": "opus",         # copy | flac | opus | aac
         "abitrate": 160,          # kbps per audio stream when re-encoding
         "keep_original": True,    # keep the lossless remux next to the encode
         "makemkv_debug": False,   # write MakeMKV's own debug log next to the logs
@@ -1628,6 +1676,17 @@ DEFAULTS = {
         # film, and a bit-exact dump of one is landfill - no keys, no map, no
         # feature bound. On by default; see rip_unmountable_video_disc.
         "salvage_video_discs": True,
+    },
+    # Making a Blu-ray out of a file. See the "Burning a Blu-ray from files"
+    # section for what each of these decides.
+    "burn": {
+        "out_dir": "~/Videos/Burn",   # the work, and the disc image
+        "format": "auto",         # auto | bd | uhd
+        "disc": "auto",           # auto | 25 | 50 | 100 | 128 (GB)
+        "speed": 0,               # write speed, x; 0 = the drive's own choice
+        "verify": True,           # read the disc back against the image
+        "keep_image": False,      # keep the .iso after a burn that verified
+        "encoder": "auto",        # auto | gpu | cpu, when a picture is encoded
     },
     # Per-event alerts. Each on_* is: both | sound | notify | none
     "alerts": {
@@ -1656,6 +1715,20 @@ DEFAULTS = {
         # is the one that means the machine is yours again.
         "on_all_done": "both",
         "on_needs_answer": "both",
+        # EMAIL, for a run nobody is watching (asked for 22 Nov). The address
+        # is the switch: empty sends nothing. Two kinds, as asked - a disc or
+        # the run finished, and something that needs somebody's hands: the
+        # drive wedged, a question waiting, a rip that failed. Not "reading
+        # hard", for the reason on_stall above stays quiet. See email_alert.
+        "email_to": "",
+        "email_on_done": True,
+        "email_on_problem": True,
+        # Who sends it and through what. Empty means the address itself,
+        # through the server its domain is known to use (EMAIL_SERVERS). The
+        # password is never in this file: it is in Windows' Credential
+        # Manager under EMAIL_CRED_TARGET.
+        "email_from": "",
+        "email_smtp": "",
         "on_progress": "none",    # periodic "still going" cue; see below
         # ...and never during an encode, whatever on_progress says. A cue every
         # 10% is worth having across the twenty minutes of reading a disc, where
@@ -1695,6 +1768,7 @@ DEFAULTS = {
         # The strip already says "reading hard" within a couple of seconds of
         # a read going outstanding - see busy_seconds - so nothing is hidden
         # in the meantime, it is only the alarm that waits for a real one.
+        # DRIVE-TUNED(BU40N) alerts.stall_seconds: set above the flat ~260 s refusal (8 of 39 alerts at 180 s fired mid-retry) -> full-budget refusal duration. See DRIVE-TUNING.md.
         "stall_seconds": 300,     # no *progress* for this long counts as stalled
         # ONCE THE DRIVE HAS SAID IT CANNOT READ, how long the title rip may
         # keep grinding with nothing new before it is ended and the ladder
@@ -1716,6 +1790,7 @@ DEFAULTS = {
         # errors and MakeMKV does sometimes report and then work around - and
         # because the first thing to try after a read failure is a smaller
         # read-ahead, which the ladder does next anyway.
+        # DRIVE-TUNED(BU40N) alerts.title_grind_minutes: 0 of 19 title rips recovered after a reported read error -> MakeMKV title outcome after a read error on this drive. See DRIVE-TUNING.md.
         "title_grind_minutes": 5,
         # An encode is not watched for stalls at all by default: nothing
         # optical is involved, the input is a file that already read cleanly,
@@ -1843,12 +1918,10 @@ MODES = {
                   "1.5-4.1 GB. H.264 discs encode at about 13x realtime and "
                   "VC-1 discs - the Lord of the Rings set - at about 14x now "
                   "that the decoder is on the GPU too. A DVD: 6.08 GB became "
-                  "1.82 GB. THE AUDIO IS COPIED, NOT RE-ENCODED, and on a "
-                  "disc with a lossless track that dominates the file: "
-                  "measured on Zack Snyder's Justice League, 3.3 GB of TrueHD "
-                  "7.1 in a 7.14 GB result whose AV1 video was only 3.56 GB. "
-                  "The six discs above were all AC-3. Set video.acodec = opus "
-                  "for a portable copy that is portable in size too.",
+                  "1.82 GB. The audio is re-encoded to Opus - 384k for 5.1, "
+                  "448k for 7.1, plus a stereo downmix - because a disc's "
+                  "lossless track is otherwise most of the file: measured, "
+                  "4.40 GiB of DTS-HD MA 7.1 beside 1.45 GiB of AV1 video.",
         "settings": {
             "video.mode": "remux",
             "video.compress": True,
@@ -1894,20 +1967,17 @@ MODES = {
             "video.trim_bars": "auto",
             "video.screen": "source",
             "video.max_height": 0,
-            # COPY, AND IT IS NOT FREE ON EVERY DISC. On an AC-3 disc the
-            # audio is a few hundred MB and copying it is obviously right -
-            # that is where the "1.5-4.1 GB" figures come from. On a disc with
-            # a lossless track it is not: measured on Zack Snyder's Justice
-            # League, TrueHD 7.1 carried 3.3 GB into a 7.14 GB "portable" file
-            # whose AV1 video was 3.56 GB. Every finished film in this library
-            # is inside the promised range, which is arithmetically impossible
-            # with a lossless track inside, so those six were AC-3 discs.
-            #
-            # Left as copy because "keep the audio, shrink the picture" is a
-            # defensible reading of the mode and re-encoding sound is the one
-            # loss this app cannot measure with VMAF. The blurb now says what
-            # it costs, which is what was actually wrong. See backlog 42.
-            "video.acodec": "copy",
+            # OPUS, AND THE OWNER SETTLED IT, 23 Nov: "the portable av1
+            # encodes are meant to be space-efficient - it makes no sense to
+            # compress the video and leave the audio full-quality, taking up
+            # more space than the visuals". This used to be copy, on the
+            # reading "keep the audio, shrink the picture", and on a disc with
+            # a lossless track that made the audio most of the file: TrueHD
+            # 7.1 was 3.3 GB of a 7.14 GB Justice League, DTS-HD MA 7.1 4.40
+            # GiB of a 6 GiB Shang-Chi. The "1.5-4.1 GB" figures were all AC-3
+            # discs. Opus keeps every channel (mapping family 1, see
+            # opus_args) and the stereo downmix is Opus already.
+            "video.acodec": "opus",
             "video.audio_langs": "eng",
             "video.sub_langs": "eng",
             "video.audio_tracks": "best",
@@ -1937,11 +2007,10 @@ MODE_NOTES = {
         "faster (~30 min -> ~3 min) than the lossless remux (which is made, "
         "re-encoded, then deleted).",
         "Only the English audio and subtitles are transferred by default.",
-        "The audio is copied as it is on the disc. On a disc with a lossless "
-        "track - TrueHD or DTS-HD MA - that track is several GB on its own "
-        "and will be most of the file: measured, 3.3 GB of TrueHD 7.1 in a "
-        "7.14 GB result whose video was 3.56 GB. Set video.acodec to opus if "
-        "the size is the point.",
+        "The audio is re-encoded to Opus, every channel kept. A disc's "
+        "lossless track - TrueHD or DTS-HD MA - is several GB on its own and "
+        "would otherwise be most of the file. Atmos and DTS:X height "
+        "channels survive only video.acodec = copy.",
     ],
 }
 
@@ -2094,10 +2163,10 @@ BUILTIN_PROFILES = {
     # apply_profile resolves it from MODES instead. There were two definitions
     # of "portable" and they had drifted apart on five of the seven settings
     # they shared: this one said x265 CRF22 where the mode says AV1 with a VMAF
-    # 90 search, and it set acodec = "opus", which is the one setting measured
-    # to break surround playback on this chain (every library file whose
-    # surround works carries AC-3; every broken one carries Opus). It also
-    # never set keep_original, so it kept the 25-40 GB lossless it was supposed
+    # 90 search. (It set acodec = "opus", which was then thought to break
+    # surround playback here; that was withdrawn 31 Aug - every observation
+    # was made on headphones, see opus_surround_is_risky - and the mode is
+    # Opus itself since 23 Nov.) It also never set keep_original, so it kept the 25-40 GB lossless it was supposed
     # to replace. Somebody picking "portable" from the profile menu got
     # something substantially worse than picking Portable as a mode, and no
     # amount of care would stop the two copies drifting again.
@@ -2565,8 +2634,9 @@ TOOL_HINTS = {
         r"C:\Program Files (x86)\HandBrake\HandBrakeCLI.exe",
     ],
     "cyanrip": [],
+    "tsmuxer": [],
 }
-TOOL_EXE = {"handbrake": "HandBrakeCLI"}
+TOOL_EXE = {"handbrake": "HandBrakeCLI", "tsmuxer": "tsMuxeR"}
 
 
 # ---------------------------------------------------------------------------
@@ -2817,13 +2887,16 @@ def clean_scratch(why="the run ended early", mine_only=False):
     an exception would replace the reason the run stopped with a worse one.
     """
     gone = []
-    me = threading.current_thread().name
+    # BY RUN, NOT BY THREAD: a batch's helpers (see Alongside) register the
+    # next film's audio scratch and the last film's mux, and a cancel of that
+    # run is a cancel of theirs too.
+    me = thread_base()
     for path in list(SCRATCH):
         if mine_only:
             _rec = SCRATCH.get(path)
             _who = (_rec[1] if isinstance(_rec, tuple) and len(_rec) > 1
                     else "")
-            if _who and _who != me:
+            if _who and thread_base(_who) != me:
                 continue
         SCRATCH.pop(path, None)
         try:
@@ -2883,6 +2956,16 @@ def clean_scratch(why="the run ended early", mine_only=False):
 # instead: anything reporting from the worker lands in BG_STATE, which the
 # front end renders as a second line, and the foreground keeps JOB to itself.
 BG_THREAD_NAME = "discripper-background"
+# THE SECOND BACKGROUND LANE. Asked for 23 Nov: a 4K HDR film is encoded by
+# the CPU (no GPU encoder here keeps HDR10 - see hdr_encoder), for hours,
+# while the GPU's one encoder sits idle and every HD film queued behind it
+# waits. A software encode goes to a worker of its own, named apart so its
+# helpers and its readout cannot be mistaken for the GPU lane's - see
+# BackgroundJobs and encode_lane. Only on a machine with a working hardware
+# encoder: without one every encode is the CPU's, and two at once would only
+# halve each other.
+BG_CPU_THREAD_NAME = BG_THREAD_NAME + "-cpu"
+CPU_LANE = "cpu"
 # How long the worker waits for more work before retiring. Short, because the
 # only cost of retiring is starting a thread again, and the cost of NOT
 # retiring is a process that will not exit - see BackgroundJobs._worker.
@@ -2926,24 +3009,235 @@ BG_STATE = {"label": "", "frac": None, "queued": 0, "running": "",
             # nothing drew it. See Progress.update.
             # BYTES, not a count of jobs. See the note above.
             "eta": "", "elapsed": 0.0, "done": None, "total": None,
-            "last": {"what": "", "out": "", "error": "", "at": 0.0}}
+            "last": {"what": "", "out": "", "error": "", "at": 0.0},
+            # A BATCH'S PLACE IN ITS OWN LIST, and the whole-batch figure
+            # drawn from it. JOB carries these for a foreground run and
+            # job_set writes here instead on this thread - see job_set - so a
+            # batch encoding behind a rip still has a "file 2 of 3" and a
+            # whole-batch bar without renumbering the rip.
+            # started  when the job in hand began, for "running 1:05:12"
+            # lanes    the helpers' own readouts - see Alongside
+            # adopted  the lane the main bar is standing in for - see
+            #          adopt_lane
+            "started": 0.0, "job": {}, "run": None, "lanes": {},
+            "adopted": ""}
 _BG_LOCK = threading.Lock()
+# THE CPU LANE'S READOUT: BG_STATE's twin, for the job on BG_CPU_THREAD_NAME.
+# Deliberate, for BG_STATE's own reason (the window asks from the main thread
+# while the worker is deep in an ffmpeg call), and separate so two jobs
+# running at once cannot write over each other's stage, bar or lanes.
+# bg_state() shows it as THE background job while the GPU lane is idle, and
+# as a row beside the GPU lane's job while both are busy.
+BG_SIDE = deepcopy(BG_STATE)
+
+
+def _mine():
+    """The readout this thread's background job writes: the CPU lane's on
+    its worker and that worker's helpers, BG_STATE everywhere else."""
+    return BG_SIDE if thread_base() == BG_CPU_THREAD_NAME else BG_STATE
+
+
+# A PIECE OF A RUN ON A THREAD OF ITS OWN. A batch overlaps films - the next
+# one's quality search runs during this one's video pass, and this one's mux
+# runs during the next one's - so one run can have up to three threads at
+# once. A helper is named "<owner>|<lane>": everything that asks which run a
+# thread belongs to (cancel, Stop, the scratch registry, which log colour)
+# reads the part before the bar, so a helper IS its run; and everything that
+# draws progress reads the lane, so a helper gets a bar of its own instead of
+# fighting the main one for it. See Alongside.
+LANE_SEP = "|"
+
+
+def thread_base(name=None):
+    """The run a thread belongs to: its name with any lane taken off."""
+    n = threading.current_thread().name if name is None else str(name)
+    return n.split(LANE_SEP, 1)[0]
+
+
+def current_lane():
+    """"" for a run's own thread, or the lane of a helper - see LANE_SEP."""
+    n = threading.current_thread().name
+    return n.split(LANE_SEP, 1)[1] if LANE_SEP in n else ""
 
 
 def on_bg_thread():
-    """True when the caller is the background worker."""
-    return threading.current_thread().name == BG_THREAD_NAME
+    """True when the caller is a background worker - either lane - or one of
+    its helpers. Both lanes are the background: the same cancel flag, the
+    same colour in the log, the same Stop."""
+    return thread_base() in (BG_THREAD_NAME, BG_CPU_THREAD_NAME)
+
+
+def _lane_set(lane, **kw):
+    """Write one helper's readout where the front end looks for it.
+
+    Copy-on-write, because bg_state() hands out a shallow copy and the front
+    end reads it on another thread: a lane dict mutated in place could change
+    under a painter halfway through drawing it.
+    """
+    if on_bg_thread():
+        with _BG_LOCK:
+            lanes = dict(_mine().get("lanes") or {})
+            lanes[lane] = dict(lanes.get(lane) or {}, **kw)
+            _mine()["lanes"] = lanes
+        return
+    lanes = dict(JOB.get("lanes") or {})
+    lanes[lane] = dict(lanes.get(lane) or {}, **kw)
+    JOB["lanes"] = lanes
+
+
+def lane_clear(lane=None):
+    """Take a helper's readout down. Its own lane unless one is named."""
+    lane = lane or current_lane()
+    if not lane:
+        return
+    if on_bg_thread():
+        with _BG_LOCK:
+            lanes = dict(_mine().get("lanes") or {})
+            lanes.pop(lane, None)
+            _mine()["lanes"] = lanes
+        return
+    lanes = dict(JOB.get("lanes") or {})
+    lanes.pop(lane, None)
+    JOB["lanes"] = lanes
+
+
+def lane_state(lane):
+    """One helper's readout in this thread's run, as a copy. {} if none."""
+    if on_bg_thread():
+        with _BG_LOCK:
+            return dict((_mine().get("lanes") or {}).get(lane) or {})
+    return dict((JOB.get("lanes") or {}).get(lane) or {})
+
+
+def adopt_lane(lane):
+    """The run's own bar is showing this helper's progress for now - so a
+    front end draws it once, on the main bar, and not also as a row of its
+    own. "" gives it back. See cmd_encode_batch's waited()."""
+    if on_bg_thread():
+        _bg_set(adopted=str(lane or ""))
+    else:
+        JOB["adopted"] = str(lane or "")
+
+
+def run_lanes():
+    """Every helper's readout, for a front end: [(is_bg, lane, state)].
+
+    In a fixed order - the film being finished, then the one being prepared -
+    so rows do not swap places as their readouts change.
+    """
+    order = {"finish": 1, "next": 2, CPU_LANE: 3}
+    got = []
+    with _BG_LOCK:
+        bg = dict(BG_STATE.get("lanes") or {})
+        bg_adopted = str(BG_STATE.get("adopted") or "")
+        side = dict(BG_SIDE)
+    # THE CPU LANE: a row of its own while the GPU lane has the main readout,
+    # or the main readout itself (see bg_state) - and then its helpers are
+    # the rows, as the GPU job's would be.
+    if side.get("running"):
+        if bg_running_main():
+            bg[CPU_LANE] = cpu_lane_row(side)
+        else:
+            bg = dict(side.get("lanes") or {})
+            bg_adopted = str(side.get("adopted") or "")
+    for name, st in bg.items():
+        if name != bg_adopted:
+            got.append((True, name, dict(st)))
+    fg_adopted = str(JOB.get("adopted") or "")
+    for name, st in dict(JOB.get("lanes") or {}).items():
+        if name != fg_adopted:
+            got.append((False, name, dict(st)))
+    # The film's own audio first - it belongs to the bar above it.
+    got.sort(key=lambda r: (not r[0],
+                            0 if r[1].startswith("audio") else
+                            order.get(r[1], 9), r[1]))
+    return got
+
+
+class Alongside:
+    """One piece of a run, on a thread of its own beside the run's.
+
+    For a batch that keeps the GPU's one encoder busy: a film's quality search
+    and its mux use the CPU and the disk, so they can run while another film's
+    video pass has the encoder - see cmd_encode_batch. The thread is named
+    into the run (see LANE_SEP), so Stop, cancel and the scratch registry
+    treat it as the run it belongs to, and its progress goes to its own lane.
+
+    NOT a daemon, for the reason the background worker is not one: a
+    half-written mux killed by the process exiting is the pair of outcomes the
+    scratch registry exists to prevent. The run's own thread always waits for
+    it before returning.
+    """
+
+    def __init__(self, lane, fn, *args, **kw):
+        self.lane = str(lane)
+        self.result = None
+        self.error = None
+        self.thread = threading.Thread(
+            target=self._go, args=(fn, args, kw), daemon=False,
+            name=f"{thread_base()}{LANE_SEP}{self.lane}")
+        self.thread.start()
+
+    def _go(self, fn, args, kw):
+        try:
+            self.result = fn(*args, **kw)
+        except BaseException as e:                               # noqa: BLE001
+            # Carried to wait(), so the run's own thread decides what a
+            # failure here means - a cancel is still a cancel over there.
+            self.error = e
+        finally:
+            lane_clear(self.lane)
+
+    def done(self):
+        return not self.thread.is_alive()
+
+    def wait(self):
+        """Its result, once it has one. Re-raises what it raised."""
+        while self.thread.is_alive():
+            self.thread.join(0.25)
+        if self.error is not None:
+            raise self.error
+        return self.result
 
 
 def bg_state():
-    """A snapshot for the strip. Never the live dict."""
+    """A snapshot for the strip. Never the live dict.
+
+    TWO LANES, ONE ANSWER for every painter that already reads this. While
+    only the CPU lane is working, its job IS the background job - stage, bar,
+    film, helpers - so the window, the strip and the tray show it exactly as
+    they show any background encode. While both are, the GPU lane's job is
+    the main one and the CPU lane's is a row under it (see run_lanes).
+    """
     with _BG_LOCK:
-        return dict(BG_STATE)
+        d = dict(BG_STATE)
+        side = dict(BG_SIDE)
+    if side.get("running") and not d.get("running"):
+        for k, val in side.items():
+            if k not in ("jobs_done", "jobs_failed", "last", "queued"):
+                d[k] = val
+    elif side.get("running"):
+        lanes = dict(d.get("lanes") or {})
+        lanes[CPU_LANE] = cpu_lane_row(side)
+        d["lanes"] = lanes
+    return d
+
+
+def bg_running_main():
+    """Is the GPU lane - the original one - busy?"""
+    with _BG_LOCK:
+        return bool(BG_STATE.get("running"))
+
+
+def cpu_lane_row(side):
+    """The CPU lane's job as a helper row, in the fields a row is drawn from."""
+    return {k: side.get(k) for k in ("stage", "what", "frac", "eta", "label",
+                                     "done", "total", "elapsed")}
 
 
 def _bg_set(**kw):
     with _BG_LOCK:
-        BG_STATE.update(kw)
+        _mine().update(kw)
 
 
 def bg_stage(stage, what=""):
@@ -2951,18 +3245,34 @@ def bg_stage(stage, what=""):
 
     Called from inside a background job. A no-op anywhere else, so a
     foreground rip cannot accidentally describe itself as background work.
+
+    A HELPER SAYS IT ABOUT ITSELF. From an Alongside thread - the next film's
+    quality search, the last film's mux - this is that piece's own line, in
+    either kind of run, and the run's main readout is left to the run.
     """
+    lane = current_lane()
+    if lane:
+        _lane_set(lane, stage=str(stage or ""), what=str(what or ""))
+        return
     if not on_bg_thread():
         return
-    _bg_set(stage=str(stage or ""), what=str(what or BG_STATE.get("what") or ""))
+    _bg_set(stage=str(stage or ""), what=str(what or _mine().get("what") or ""))
 
 
-def bg_finished(what, out="", error=""):
-    """Record how the job that just ended turned out, for one flash."""
+def bg_finished(what, out="", error="", keep_stage=False):
+    """Record how the job that just ended turned out, for one flash.
+
+    keep_stage is for a batch reporting one film of several: by the time a
+    film's result is in, the next film's video pass may already be what the
+    stage describes, and blanking it would take the words off a running bar.
+    """
     with _BG_LOCK:
+        # "last" is BG_STATE's whichever lane finished: it is the one flash
+        # the front end watches for. The stage is the finishing lane's own.
         BG_STATE["last"] = {"what": str(what or ""), "out": str(out or ""),
                             "error": str(error or ""), "at": time.time()}
-        BG_STATE["stage"] = ""
+        if not keep_stage:
+            _mine()["stage"] = ""
 
 
 class BackgroundJobs:
@@ -2984,6 +3294,81 @@ class BackgroundJobs:
         self.lock = threading.Lock()
         self._running = ""
         self._count = 0
+        # THE CPU LANE - see BG_CPU_THREAD_NAME. Its own queue and worker, so
+        # a four-hour software encode does not hold the GPU's line; serial
+        # within itself, because two CPU encodes at once halve each other.
+        self.cpu_q = queue.Queue()
+        self.cpu_thread = None
+        self._cpu_running = ""
+        # WHO QUEUED EACH JOB, by job number: the run (thread_base) that
+        # submitted it, until it ends or is dropped. So a run can wait for
+        # its OWN work - see pending_for. Found in review 23 Nov: the
+        # auto-rip's last wait counted every job in both lanes, so an encode
+        # queued from the window beside it held the run open for hours, and
+        # one gated on the auto-rip ending waited for the run that was
+        # waiting for it - a deadlock only Stop could break.
+        self._owners = {}
+
+    def _owned(self, jid, fn):
+        """fn, wrapped so its job number leaves _owners however it ends."""
+        def job():
+            try:
+                fn()
+            finally:
+                self._disown(jid)
+        job.jid = jid
+        return job
+
+    def _disown(self, jid):
+        with self.lock:
+            self._owners.pop(jid, None)
+
+    def pending_for(self, owner):
+        """Jobs `owner` queued that have not ended: waiting or in hand."""
+        with self.lock:
+            return sum(1 for o in self._owners.values() if o == owner)
+
+    def _lane_idle(self, cpu):
+        """A lane has finished its job (however it ended): mark it idle and,
+        if a Stop is standing and the other lane is idle too, clear it.
+
+        THE STOP IS CLEARED BY THE LAST LANE TO LET GO, under the lock, so
+        the two lanes' endings cannot both see the other still busy. It used
+        to be cleared by whichever job raised Cancelled first, inside
+        _run_job. Found in review 23 Nov: both lanes read this one flag and
+        Stop kills both lanes' processes, so the second lane then found it
+        clear - its killed encode read as a failure (an "Encode failed" alert
+        and email), or, between processes, it carried on as if Stop had never
+        been pressed. And a budging job (drain_hot) that was stopped cleared
+        it under the batch that ran it, which carried on to its next film.
+        request_bg_cancel has already emptied the queues, so whatever arrives
+        after this is new work nobody asked to stop.
+        """
+        with self.lock:
+            if cpu:
+                self._cpu_running = ""
+            else:
+                self._running = ""
+            if (BG_CANCEL.is_set() and not self._running
+                    and not self._cpu_running):
+                clear_bg_cancel()
+        # A SHUTDOWN SOMEBODY ASKED FOR AND OTHER WORK WAS HOLDING UP - see
+        # maybe_shutdown. Outside the lock: it runs a command.
+        if SHUTDOWN_OWED and not self.pending():
+            try:
+                maybe_shutdown(SHUTDOWN_OWED.get("settings") or {})
+            except Exception:                                    # noqa: BLE001
+                pass
+
+    def pending_others(self):
+        """Jobs waiting or in hand, not counting the one on this thread."""
+        me = thread_base()
+        n = self.pending_queued() + self.cpu_q.qsize()
+        if self._running and me != BG_THREAD_NAME:
+            n += 1
+        if self._cpu_running and me != BG_CPU_THREAD_NAME:
+            n += 1
+        return n
 
     # -- the worker ----------------------------------------------------
     def _worker(self):
@@ -3020,32 +3405,41 @@ class BackgroundJobs:
                 continue
             which, label, fn = item
             self._running = label
+            # `started` so a front end can say how long the job has run, and
+            # `job`/`run`/`lanes` cleared because they describe one job: a
+            # batch's "file 2 of 3" must not outlive it onto the next one.
             _bg_set(running=label, label=label, frac=None,
-                    queued=self.pending_queued())
+                    queued=self.pending_queued(), started=time.time(),
+                    job={}, run=None, lanes={}, adopted="")
             try:
-                fn()
-                with _BG_LOCK:
-                    BG_STATE["jobs_done"] += 1
-            except Cancelled:
-                # The user stopped the run. Not a failure, and not a reason to
-                # take the rest of the queue down with it.
-                info(f"Background: dropped '{label}' - the run was cancelled.")
-                # AND THE FLAG GOES WITH IT. request_bg_cancel already emptied
-                # the queue, so anything arriving after this is new work that
-                # nobody has asked to stop - and left set, the flag would kill
-                # it before it ran a line.
-                clear_bg_cancel()
-            except Exception as e:                              # noqa: BLE001
-                with _BG_LOCK:
-                    BG_STATE["jobs_failed"] += 1
-                warn(f"Background job '{label}' failed: {e}")
-                log("BACKGROUND TRACEBACK: " + traceback.format_exc())
+                self._run_job(label, fn)
             finally:
-                self._running = ""
+                self._lane_idle(cpu=False)
                 idle_since = time.time()
                 which.task_done()
                 _bg_set(running="", label="", frac=None, stage="", what="",
-                        queued=self.pending_queued())
+                        queued=self.pending_queued(), started=0.0,
+                        job={}, run=None, lanes={}, adopted="")
+
+    def _run_job(self, label, fn):
+        """One job, with the bookkeeping every job gets. True if it finished."""
+        try:
+            fn()
+            with _BG_LOCK:
+                BG_STATE["jobs_done"] += 1
+            return True
+        except Cancelled:
+            # The user stopped the run. Not a failure, and not a reason to
+            # take the rest of the queue down with it.
+            info(f"Background: dropped '{label}' - the run was cancelled.")
+            # The flag is NOT cleared here any more - see _lane_idle, which
+            # does it once no lane is left holding a job.
+        except Exception as e:                              # noqa: BLE001
+            with _BG_LOCK:
+                BG_STATE["jobs_failed"] += 1
+            warn(f"Background job '{label}' failed: {e}")
+            log("BACKGROUND TRACEBACK: " + traceback.format_exc())
+        return False
 
     def start(self):
         with self.lock:
@@ -3071,23 +3465,84 @@ class BackgroundJobs:
             pass
         return (self.q,) + self.q.get(timeout=timeout)
 
-    def submit(self, label, fn, first=False):
+    def _cpu_worker(self):
+        """The CPU lane's loop: _worker's shape, on its own queue.
+
+        Its writes land in BG_SIDE because this thread is named
+        BG_CPU_THREAD_NAME - _bg_set and friends ask the thread, so the job
+        it runs needs to know nothing about lanes.
+        """
+        idle_since = time.time()
+        while True:
+            try:
+                label, fn = self.cpu_q.get(timeout=0.25)
+            except queue.Empty:
+                if self.quit.is_set():
+                    with self.lock:
+                        self.cpu_thread = None
+                    return
+                if time.time() - idle_since > BG_IDLE_SECONDS:
+                    with self.lock:
+                        if self.cpu_q.empty():
+                            self.cpu_thread = None
+                            return
+                continue
+            self._cpu_running = label
+            _bg_set(running=label, label=label, frac=None,
+                    queued=self.cpu_q.qsize(), started=time.time(),
+                    job={}, run=None, lanes={}, adopted="")
+            try:
+                self._run_job(label, fn)
+            finally:
+                self._lane_idle(cpu=True)
+                idle_since = time.time()
+                self.cpu_q.task_done()
+                _bg_set(running="", label="", frac=None, stage="", what="",
+                        queued=self.cpu_q.qsize(), started=0.0,
+                        job={}, run=None, lanes={}, adopted="")
+
+    def _start_cpu_locked(self):
+        if self.cpu_thread and self.cpu_thread.is_alive():
+            return
+        self.quit.clear()
+        # NOT a daemon, for _start_locked's reason.
+        self.cpu_thread = threading.Thread(target=self._cpu_worker,
+                                           name=BG_CPU_THREAD_NAME,
+                                           daemon=False)
+        self.cpu_thread.start()
+
+    def submit(self, label, fn, first=False, lane=""):
         """Queue one job. `first` puts it at the head of the line.
 
         Not a preemption: the job already running keeps the thread until it
         returns, because it is holding a half-written file and knows how to
         clean up after itself. A budging job goes next.
+
+        lane=CPU_LANE sends it to the CPU lane's own line instead - see
+        encode_lane for which jobs those are.
         """
+        owner = thread_base()
+        if lane == CPU_LANE:
+            with self.lock:
+                self._count += 1
+                jid = self._count
+                self._owners[jid] = owner
+                self.cpu_q.put((str(label), self._owned(jid, fn)))
+                self._start_cpu_locked()
+            return jid
         # PUT FIRST, THEN ENSURE A WORKER, both under the lock the retiring
         # worker takes. Either it is alive and has not retired - so it will
         # see this item - or self.thread is already None and a fresh one
         # starts. There is no order in which the item is left unowned.
         with self.lock:
             self._count += 1
-            (self.hot if first else self.q).put((str(label), fn))
+            jid = self._count
+            self._owners[jid] = owner
+            (self.hot if first else self.q).put((str(label),
+                                                 self._owned(jid, fn)))
             self._start_locked()
         _bg_set(queued=self.pending_queued())
-        return self._count
+        return jid
 
     def pending_queued(self):
         """Waiting, not counting the one in hand."""
@@ -3105,10 +3560,17 @@ class BackgroundJobs:
         Serial either way, which is the point: two encodes at once would halve
         the speed of both and thrash the disk.
 
-        Returns how many it ran. Exceptions are handled exactly as the
-        worker's are, because a job that fails while budging must not take
+        Returns how many it ran. Exceptions are handled by the same _run_job
+        as the worker's, because a job that fails while budging must not take
         the batch down with it.
+
+        ONLY ON THE GPU LANE'S OWN WORKER, whose line this is and whose
+        _running and BG_STATE it borrows. Anywhere else it runs nothing -
+        found in review 23 Nov, a CPU-lane batch calling it ran the GPU line's
+        tails beside the GPU's own encode and left pending() at 1 for ever.
         """
+        if thread_base() != BG_THREAD_NAME:
+            return 0
         ran = 0
         while True:
             try:
@@ -3117,44 +3579,61 @@ class BackgroundJobs:
                 return ran
             was = self._running
             self._running = label
+            # The batch's place in its list is not this job's, so it is put
+            # aside for the length of the job and given back after.
+            with _BG_LOCK:
+                was_job = dict(BG_STATE.get("job") or {})
+                was_run = BG_STATE.get("run")
             _bg_set(running=label, label=label, frac=None,
-                    queued=self.pending_queued())
+                    queued=self.pending_queued(), job={}, run=None)
             try:
-                fn()
-                with _BG_LOCK:
-                    BG_STATE["jobs_done"] += 1
-                ran += 1
-            except Cancelled:
-                info(f"Background: dropped '{label}' - the run was cancelled.")
-                clear_bg_cancel()
-            except Exception as e:                              # noqa: BLE001
-                with _BG_LOCK:
-                    BG_STATE["jobs_failed"] += 1
-                warn(f"Background job '{label}' failed: {e}")
-                log("BACKGROUND TRACEBACK: " + traceback.format_exc())
+                if self._run_job(label, fn):
+                    ran += 1
             finally:
                 self.hot.task_done()
                 self._running = was
                 _bg_set(running=was, label=was, frac=None, stage="", what="",
-                        queued=self.pending_queued())
+                        queued=self.pending_queued(), job=was_job,
+                        run=was_run)
 
     # -- what the front end asks ---------------------------------------
     def pending(self):
-        """Jobs waiting plus the one in hand."""
-        return self.pending_queued() + (1 if self._running else 0)
+        """Jobs waiting plus the one in hand, in both lanes."""
+        return (self.pending_queued() + (1 if self._running else 0)
+                + self.cpu_q.qsize() + (1 if self._cpu_running else 0))
 
     def running(self):
         return self._running
 
-    def drain(self, timeout=None, on_wait=None):
-        """Wait for the queue to empty. Returns True if it did."""
+    def cpu_running(self):
+        return self._cpu_running
+
+    def drain(self, timeout=None, on_wait=None, owner=None):
+        """Wait for the queue to empty. Returns True if it did.
+
+        owner= waits only for the jobs that run queued - see pending_for -
+        which is what a run that is ending wants: its own work, not
+        somebody else's batch.
+
+        STOP ENDS THE WAITING, NOT THE JOBS. REPORTED 23 Nov: an auto-rip
+        that had finished its discs sat here waiting for a four-hour 4K
+        encode, and Stop said "Stopping - waiting for the engine to exit..."
+        and went on saying it - there was no engine process to stop and this
+        loop never looked at the flag. The background job is a different film
+        and keeps going (its own Stop is beside the bar); the run that was
+        waiting for it ends, which is what the person asked for.
+        """
         t0 = time.time()
-        while self.pending():
+        left = ((lambda: self.pending_for(owner)) if owner is not None
+                else self.pending)
+        while left():
             if timeout is not None and time.time() - t0 > timeout:
+                return False
+            if cancel_requested():
                 return False
             if on_wait:
                 try:
-                    on_wait(self.pending(), self._running)
+                    on_wait(left(), self._running)
                 except Exception:                               # noqa: BLE001
                     pass
             time.sleep(0.5)
@@ -3163,9 +3642,9 @@ class BackgroundJobs:
     def shutdown(self, timeout=None, on_wait=None):
         got = self.drain(timeout=timeout, on_wait=on_wait)
         self.quit.set()
-        t = self.thread
-        if t and t.is_alive():
-            t.join(timeout=3.0)
+        for t in (self.thread, self.cpu_thread):
+            if t and t.is_alive():
+                t.join(timeout=3.0)
         return got
 
     def forget_queued(self):
@@ -3173,14 +3652,17 @@ class BackgroundJobs:
         it is holding a half-written file and knows how to clean up after
         itself."""
         n = 0
-        for which in (self.hot, self.q):
+        for which in (self.hot, self.q, self.cpu_q):
             while True:
                 try:
-                    which.get_nowait()
+                    _item = which.get_nowait()
                 except queue.Empty:
                     break
                 n += 1
                 which.task_done()
+                # Never run, so its wrapper never disowns it.
+                _fn = _item[-1] if isinstance(_item, tuple) else None
+                self._disown(getattr(_fn, "jid", None))
         _bg_set(queued=self.pending_queued())
         return n
 
@@ -3257,6 +3739,9 @@ def stop_engine(why=""):
 
 def clear_cancel():
     CANCEL.clear()
+    # A shutdown owed by the last run is that run's; a new one decides its
+    # own at its end. See maybe_shutdown.
+    SHUTDOWN_OWED.clear()
     # AND ANY SKIP NOBODY REACHED. This is the FOREGROUND run boundary, which
     # is the right one: the skip is consumed by the sweep, and a stretch the
     # last disc was asked to step over is not owed to the next one.
@@ -3346,7 +3831,17 @@ class Progress:
     def _print_header(self, reason=""):
         self._header_shown = True
         self._last_header = time.time()
-        hdr = job_header()
+        if current_lane():
+            # A helper's bar has a row of its own in the window; a header
+            # printed from it would land between the main bar's lines.
+            return
+        # A BACKGROUND JOB'S HEADER IS ITS OWN. Seen 23 Nov with Project Hail
+        # Mary encoding on the CPU lane while Black Panther ripped: the log
+        # said "Disc #1 Marvel'S Black Panther [Blu-ray] ... -> encoding",
+        # the rip's disc with the encode's stage. JOB is the foreground's;
+        # a background job keeps its own beside its readout - see job_header.
+        hdr = (job_header(_mine().get("job") or {}) if on_bg_thread()
+               else job_header())
         if self.label:
             hdr = (hdr + "  ->  " if hdr else "") + str(self.label)
         if not hdr:
@@ -3454,6 +3949,10 @@ class Progress:
     def update(self, frac, label=None, done=None, total=None):
         now = time.time()
         frac = max(0.0, min(1.0, float(frac)))
+        lane = current_lane()
+        if lane:
+            self._lane_update(lane, now, frac, label, done, total)
+            return
         # a large step backwards means the engine restarted this phase
         if frac + 0.02 < self.frac:
             self.reset(label, reason="progress restarted")
@@ -3490,7 +3989,14 @@ class Progress:
             # bar with no bytes and no time remaining beside it is the thing
             # that made the foreground bar worth building in the first place.
             # Nothing is emitted from here - whoever draws the strip reads it.
-            _bg_set(eta=eta, elapsed=elapsed, done=done, total=total)
+            # `run` is the whole batch, from the batch's own place in its list
+            # - see job_set - pinned where this bar is pinned, as the
+            # foreground's is.
+            with _BG_LOCK:
+                _job = dict(_mine().get("job") or {})
+            _bg_set(eta=eta, elapsed=elapsed, done=done, total=total,
+                    run=run_progress(frac if self.run_at is None
+                                     else self.run_at, job=_job))
             return
         if PROGRESS_SINK is not None:
             try:
@@ -3525,9 +4031,45 @@ class Progress:
         sys.stdout.flush()
         self._bar_open = True
 
+    def _lane_update(self, lane, now, frac, label, done, total):
+        """A helper's bar: the same readout, into its own lane.
+
+        No restart header, no cue, no console line and nothing in JOB or the
+        main BG_STATE fields - those belong to the run's own thread, whose
+        bar is still running beside this one.
+        """
+        self.frac = frac
+        if label is not None:
+            self.label = label
+        if total is not None:
+            self.total_bytes = total
+        if now - self.last < 0.15 and frac < 1.0:
+            return
+        self.last = now
+        if done is None:
+            done, total = self.bytes_now(frac)
+        elif total is None:
+            total = self.total_bytes
+        elapsed = now - self.start
+        eta = "--:--"
+        if frac > 0.01:
+            eta = human_time(max(0.0, elapsed / frac - elapsed))
+        _lane_set(lane, label=str(self.label or ""), frac=frac, eta=eta,
+                  elapsed=elapsed, done=done, total=total)
+
     def done(self):
+        if current_lane():
+            _lane_set(current_lane(), frac=None, eta="", done=None,
+                      total=None)
+            return
         if on_bg_thread():
-            _bg_set(frac=None, eta="", done=None, total=None)
+            with _BG_LOCK:
+                _job = dict(BG_STATE.get("job") or {})
+            # The whole batch holds its ground between bars, as the
+            # foreground's does below: this item is off the list either way.
+            _bg_set(frac=None, eta="", done=None, total=None,
+                    run=run_progress(1.0 if self.run_at is None
+                                     else self.run_at, job=_job))
             return
         if PROGRESS_SINK is not None:
             try:
@@ -3740,6 +4282,14 @@ def start_proc(cmd):
     not two ffmpegs.
 
     Registered like any other process, so Stop kills it.
+
+    ITS OUTPUT IS READ AS IT ARRIVES, on a thread of its own. MEASURED 10 Oct
+    on the dremastered Fellowship: nothing read the pipe until finish_proc,
+    so once ffmpeg's stream dump and stats lines filled it, each audio pass
+    blocked on its next write at 0 CPU seconds. They ran AFTER the video, one
+    at a time, as finish_proc reached each: 3:40 and then 2:30 on a film whose
+    video pass had already ended. The reader also keeps how far ffmpeg has
+    got - see proc_seconds - which is what a bar for the wait is drawn from.
     """
     log("RUN (parallel): " + fmt_cmd(cmd))
     if DRY_RUN:
@@ -3753,24 +4303,81 @@ def start_proc(cmd):
         err(f"Command not found: {cmd[0]}")
         return None
     _register_proc(proc)
+    proc.dr_seen = {"t": 0.0, "started": time.time(), "ended": 0.0}
+    proc.dr_tail = []
+
+    def drain():
+        try:
+            for line in proc.stdout:
+                line = line.rstrip("\r\n")
+                proc.dr_tail.append(line)
+                if len(proc.dr_tail) > 2 * PROC_TAIL_LINES:
+                    del proc.dr_tail[:PROC_TAIL_LINES]
+                if line.strip() and not line.startswith(
+                        ("PRGV:", "PRGC:", "PRGT:")):
+                    log("    | " + line)
+                mt = _FF_TIME_RX.search(line)
+                if mt:
+                    proc.dr_seen["t"] = max(
+                        proc.dr_seen["t"],
+                        int(mt.group(1)) * 3600 + int(mt.group(2)) * 60
+                        + float(mt.group(3)))
+        except (OSError, ValueError):
+            pass
+        finally:
+            proc.dr_seen["ended"] = time.time()
+
+    # NOT a background-named thread, and it never reports progress itself:
+    # Progress routes by the thread it is called from, and this one belongs to
+    # no run. The owning thread reads proc_seconds and moves its own bar.
+    proc.dr_reader = threading.Thread(target=drain, daemon=True,
+                                      name="discripper-pipe-reader")
+    proc.dr_reader.start()
     return proc
 
 
-def finish_proc(proc, label=""):
-    """Wait for a start_proc() child. Returns (returncode, output)."""
+# How much of a parallel tool's output finish_proc hands back. Everything goes
+# to the log as it arrives; this is only the tail a caller might want to show.
+PROC_TAIL_LINES = 400
+
+
+def proc_seconds(proc):
+    """How far into the film a start_proc() ffmpeg has written, in seconds."""
+    try:
+        return float(proc.dr_seen.get("t") or 0.0)
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
+
+
+def finish_proc(proc, label="", tick=None):
+    """Wait for a start_proc() child. Returns (returncode, output tail).
+
+    tick, if given, is called about four times a second while it waits, so a
+    bar can move during the wait instead of sitting at whatever it last said.
+    """
     if proc is None:
         return 0, ""
     try:
-        out, _e = proc.communicate()
+        while True:
+            try:
+                proc.wait(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                if tick is not None:
+                    try:
+                        tick()
+                    except Exception:                            # noqa: BLE001
+                        pass
     except Exception as e:                                       # noqa: BLE001
         warn(f"{label or 'a parallel tool'} could not be waited on: {e}")
         return 1, ""
     finally:
         _unregister_proc(proc)
-    for line in (out or "").splitlines():
-        if line.strip() and not line.startswith(("PRGV:", "PRGC:", "PRGT:")):
-            log("    | " + line)
-    return proc.returncode, out or ""
+    reader = getattr(proc, "dr_reader", None)
+    if reader is not None:
+        reader.join(timeout=10)
+    tail = list(getattr(proc, "dr_tail", None) or [])[-PROC_TAIL_LINES:]
+    return proc.returncode, "\n".join(tail)
 
 
 # ---------------------------------------------------------------------------
@@ -3962,6 +4569,59 @@ def bounded(fn, seconds, default=None):
     t.start()
     t.join(seconds)
     return box[0] if box else default
+
+
+_PROBES = {}
+_PROBES_LOCK = threading.Lock()
+
+
+def probe_once(key, fn, seconds, default):
+    """bounded(), with AT MOST ONE CALL IN FLIGHT per key.
+
+    FOR THE LOOPS THAT WAIT ON THE DRIVE BETWEEN DISCS. Seen 23 Nov at
+    11:42: a disc went into a drive that could no longer read anything, the
+    driver's commands to it timed out five times in a row (cdrom Event 11
+    every 27 s), and wait_for_tray's disc_present() sat inside them - the run
+    printed nothing for five minutes and a Stop could not land until the
+    drive let go. Bounded, the loop keeps its clock and its Stop; and with
+    one call per key in flight, a drive that does not answer is asked once
+    and waited on, not sent a fresh command every poll for its queue to time
+    out one after another.
+
+    A call still running from an earlier poll is joined, not repeated; one
+    that has finished is never reused, so an answer is never older than the
+    call that produced it.
+    """
+    with _PROBES_LOCK:
+        cur = _PROBES.get(key)
+        if cur is None or cur["done"]:
+            cur = {"done": False, "val": default}
+
+            def go(box=cur):
+                try:
+                    box["val"] = fn()
+                except Exception:                                # noqa: BLE001
+                    box["val"] = default
+                box["done"] = True
+
+            cur["t"] = threading.Thread(target=go, daemon=True,
+                                        name="discripper-probe")
+            _PROBES[key] = cur
+            cur["t"].start()
+    cur["t"].join(seconds)
+    return cur["val"] if cur["done"] else default
+
+
+# How long a wait loop waits for one look at the drive before taking the
+# answer that keeps it waiting. Long enough for a disc that is mounting.
+PROBE_SECONDS = 5.0
+
+
+def _present(letter, default):
+    """disc_present for a wait loop - see probe_once."""
+    return bool(probe_once(("present", str(letter).upper()),
+                           lambda: disc_present(letter), PROBE_SECONDS,
+                           default))
 
 
 _VOL_SLOW = {}
@@ -4264,11 +4924,10 @@ def salvage_disc(settings, letter, out_dir=None):
     the hands it exists to avoid. A re-seat is a thing to ask a human for,
     never something to do to them.
     """
-    out = []
     say("")
     if not disc_present(letter):
         warn("Salvage: nothing in the drive.")
-        return {"reseated": False, "scanned": False}
+        return
     info("Salvage: reading the surface to find out what is wrong. The tray "
          "is left alone.")
 
@@ -4276,7 +4935,7 @@ def salvage_disc(settings, letter, out_dir=None):
     if read is None or size <= 0:
         warn("Salvage: the drive would not open for a raw read, so the "
              "surface could not be checked.")
-        return {"reseated": False, "scanned": False}
+        return
     iso = None
     if out_dir:
         Path(out_dir).mkdir(parents=True, exist_ok=True)
@@ -4296,15 +4955,11 @@ def salvage_disc(settings, letter, out_dir=None):
             read.close()
         except Exception:
             pass
-    rep["reseated"] = False        # the tray is never touched here
-    rep["scanned"] = True
-    rep["iso"] = str(iso) if iso else None
     if not rep["unreadable"]:
         ok("Salvage: the whole surface read back this time - the disc is "
            "readable, so the retry has a fair chance.")
         if iso and iso.exists():
             iso.unlink()            # nothing wrong with it; no need for a copy
-            rep["iso"] = None
     else:
         pct = rep["unreadable"] / max(1, rep["size"]) * 100
         warn(f"Salvage: {human_size(rep['unreadable'])} of "
@@ -4323,7 +4978,6 @@ def salvage_disc(settings, letter, out_dir=None):
         info("Wash the disc with a little liquid soap and dry it with a "
              "microfibre cloth before the next attempt - it is not folklore, "
              "it is the single most effective thing for a read error.")
-    return rep
 
 
 def disc_present(letter):
@@ -4331,6 +4985,37 @@ def disc_present(letter):
         return True
     total, _ = audio_cd_tracks(letter)
     return total > 0
+
+
+def volume_identity(letter):
+    """(label, serial) of the mounted volume in `letter`, or None.
+
+    For telling one disc from the next without waiting for the drive to read
+    empty in between - see wait_for_tray. GetVolumeInformation answers in
+    tens of milliseconds from what Windows already has mounted; it is not a
+    drive query in the sense that WMI is. None for anything without a
+    filesystem (an audio CD), and off Windows, where the empty-drive test is
+    all there is.
+    """
+    if os.name != "nt" or not letter:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        name = ctypes.create_unicode_buffer(261)
+        fs = ctypes.create_unicode_buffer(261)
+        serial = wintypes.DWORD(0)
+        maxc = wintypes.DWORD(0)
+        flags = wintypes.DWORD(0)
+        ok = ctypes.windll.kernel32.GetVolumeInformationW(
+            ctypes.c_wchar_p(f"{str(letter)[0]}:\\"), name, 261,
+            ctypes.byref(serial), ctypes.byref(maxc), ctypes.byref(flags),
+            fs, 261)
+        if not ok:
+            return None
+        return (name.value, int(serial.value))
+    except Exception:                                            # noqa: BLE001
+        return None
 
 
 _DISC_SEEN = {}
@@ -4502,6 +5187,34 @@ def classify_disc(letter, settle=True, settings=None):
     return name_disc(d, settings)
 
 
+def already_ripped(settings, disc):
+    """The sidecar of a finished rip of this very disc, or None.
+
+    Looked for one folder deep in the folder this kind of disc rips to, which
+    is where every rip puts its film and its .ripinfo.json. A match is the
+    same raw label AND the same filesystem size - the label alone is shared by
+    every disc of a boxed set, the size is not. Never raises.
+    """
+    try:
+        label = str(disc.get("raw_label") or disc.get("label") or "")
+        size = disc.get("fs_size")
+        if not label or not size:
+            return None
+        base = Path(out_dir_for(settings, disc.get("type") or "bluray"))
+        for sc in base.glob("*/*.ripinfo.json"):
+            try:
+                old = (json.loads(sc.read_text(encoding="utf-8")) or {}).get(
+                    "disc") or {}
+            except (OSError, ValueError):
+                continue
+            if (str(old.get("raw_label") or old.get("label") or "") == label
+                    and old.get("fs_size") == size):
+                return sc
+    except Exception:                                            # noqa: BLE001
+        return None
+    return None
+
+
 def disc_signature(disc):
     """Identity of the loaded disc, for 'is this the same disc again?' checks."""
     # raw_label, not label: a disc we have renamed to Untitled DVD must not
@@ -4555,9 +5268,22 @@ def wait_for_tray(letter, reason, attention=False, poll=2.0, timeout=0):
     somebody is standing at the machine feeding it discs. The unattended loop
     passes its own budget.
     """
-    if not disc_present(letter):
+    # EVERY LOOK AT THE DRIVE IN HERE IS BOUNDED - see probe_once. An answer
+    # that does not come in time is the one that keeps the loop waiting, so a
+    # drive that has stopped answering costs a pause, never a frozen run.
+    if not _present(letter, True):
         _DISC_SEEN.pop(letter.upper(), None)
         return True
+    # A SWAP COUNTS AS A REMOVAL. REPORTED 23 Nov: after Crazy Rich Asians the
+    # loop said "Take Crazy Rich Asians out of D:" for an hour while several
+    # other discs went in and out, then gave up - and Aquaman was in the drive
+    # the whole time it was saying so. The tray was never empty at the moment
+    # of a two-second poll: a quick swap, and a drive that takes its time to
+    # say "no media". The volume in the drive is the better question - a
+    # different label or serial is a different disc, however fast it came.
+    _vol_key = ("volume", str(letter).upper())
+    first_vol = probe_once(_vol_key, lambda: volume_identity(letter),
+                           PROBE_SECONDS, None)
     began = said = time.time()
     deadline = (began + float(timeout)) if timeout else 0.0
     # BACKING OFF, AND STAMPED WITH THE WAIT. Fixed at every 30 seconds this
@@ -4570,9 +5296,17 @@ def wait_for_tray(letter, reason, attention=False, poll=2.0, timeout=0):
     gap = 30.0
     waiting_on_user(reason, attention)
     try:
-        while disc_present(letter):
+        while _present(letter, True):
             if cancel_requested():
                 return False
+            now_vol = probe_once(_vol_key, lambda: volume_identity(letter),
+                                 PROBE_SECONDS, None)
+            if first_vol and now_vol and now_vol != first_vol:
+                info(f"A different disc is in {letter}: "
+                     f"({now_vol[0] or 'no label'}) - taking it as the next.")
+                riplog("tray_swap_seen", drive=str(letter or ""),
+                       was=str(first_vol[0]), now=str(now_vol[0]))
+                break
             if deadline and time.time() > deadline:
                 # Said here rather than left to the caller, because every
                 # caller that passes a timeout wants the same sentence and the
@@ -4593,18 +5327,73 @@ def wait_for_tray(letter, reason, attention=False, poll=2.0, timeout=0):
     return True
 
 
+def refused_disc(letter):
+    """The drive's sense when it has a disc in it that it will not read, else
+    "".
+
+    REPORTED 23 Nov: "I put a new disc into the drive to auto-rip but it
+    hasn't been detected". It was in, and the drive said so - door closed,
+    medium present (GET EVENT STATUS), no current profile (GET CONFIGURATION)
+    and TEST UNIT READY answering 2/30/00, NOT READY, INCOMPATIBLE MEDIUM
+    INSTALLED. Windows mounts nothing for that, so disc_present() is False
+    and the auto-rip printed "Waiting for a disc in D:" for sixteen minutes
+    over a disc sitting in the tray. A tray cycle did not change it.
+
+    Sense key 2 with ASC 30h is the drive saying it cannot work out what the
+    medium is (30/00 incompatible, 30/01 unknown format, 30/02 incompatible
+    format); key 3 is a medium error. Neither is "no disc" (2/3A) or "spinning
+    up" (2/04). TEST UNIT READY touches no medium - see drive_sense - so this
+    is safe to ask of an empty drive every few seconds.
+    """
+    try:
+        got = str(drive_sense(letter, timeout=REFUSED_DISC_TIMEOUT) or "")
+    except Exception:                                            # noqa: BLE001
+        return ""
+    k, _, rest = got.partition("/")
+    if (k == "2" and rest.startswith("30/")) or k == "3":
+        return got
+    return ""
+
+
+# How long a refusal has to last before it is said. A good disc can answer
+# something other than ready for a few seconds while the drive identifies it;
+# it measured 2/3A/02 then 2/30/00 within fourteen seconds of a tray closing on
+# a disc that never came ready, so this waits well past that.
+REFUSED_DISC_SECONDS = 45
+# And how often to ask while waiting. One TEST UNIT READY.
+REFUSED_DISC_POLL = 15
+# THE DRIVE'S OWN LIMIT FOR IT, NOT 30 s. Found in review 23 Nov: a
+# pass-through that times out can make the port driver reset the bus, and on
+# this enclosure a bus reset drops the medium (see _spti) - and a drive still
+# in a recovery after a failed read can take 265 s to answer anything. The
+# loop never waits on it: refused_disc runs through probe_once.
+REFUSED_DISC_TIMEOUT = 300
+
+
 def wait_for_disc(letter, poll=3.0, timeout=None, settings=None, reason=None):
     start = time.time()
     spinner = "|/-\\"
     i = 0
     gui = OUTPUT_SINK is not None
     said = 0.0
+    # NOT ASKED THE MOMENT THE WAIT BEGINS. A wait that follows a failed
+    # disc can start while the drive is still recovering from it, which is
+    # the one time drive_sense's own note says not to ask; one poll in, it
+    # has had its chance to settle.
+    asked = start
+    refused_since = 0.0
+    refused_said = False
     waiting_on_user(reason or f"Insert a disc in {letter}: to carry on")
     try:
         while True:
             if cancel_requested():
                 return False
-            if disc_present(letter):
+            # Bounded, like every look at the drive in a wait - see
+            # probe_once.
+            if _present(letter, False):
+                if refused_said:
+                    riplog("disc_refused", drive=str(letter), cleared=True,
+                           waited=round(time.time() - refused_since))
                 waiting_on_user("")         # it is in: the run is ours again
                 if not gui:
                     sys.stdout.write("\r" + " " * 40 + "\r")
@@ -4615,6 +5404,40 @@ def wait_for_disc(letter, poll=3.0, timeout=None, settings=None, reason=None):
                 return True
             if timeout and time.time() - start > timeout:
                 return False
+            # A DISC IN THE TRAY THAT THE DRIVE WILL NOT READ is not an empty
+            # drive, and waiting for one to appear will never end. Said once,
+            # when it has lasted, in the strip as well as the log - and taken
+            # back if the drive clears it. See refused_disc.
+            if time.time() - asked >= REFUSED_DISC_POLL:
+                asked = time.time()
+                why = probe_once(("sense", str(letter).upper()),
+                                 lambda: refused_disc(letter),
+                                 PROBE_SECONDS, "")
+                if not why:
+                    if refused_said:
+                        refused_said = False
+                        waiting_on_user(reason or f"Insert a disc in {letter}: "
+                                                  f"to carry on")
+                    refused_since = 0.0
+                elif not refused_since:
+                    refused_since = time.time()
+                elif (not refused_said and time.time() - refused_since
+                        >= REFUSED_DISC_SECONDS):
+                    refused_said = True
+                    warn(f"There is a disc in {letter}: that the drive cannot "
+                         f"read (sense {why}: it cannot tell what kind of "
+                         f"disc it is). Check it is label side up and clean, "
+                         f"then put it back in. If a disc that read before "
+                         f"does the same, unplug the drive for ten seconds.")
+                    waiting_on_user(f"The disc in {letter}: cannot be read - "
+                                    f"check it and put it back",
+                                    attention=True)
+                    riplog("disc_refused", drive=str(letter), sense=why)
+                    if settings is not None:
+                        alert(settings, "disc_refused",
+                              f"The disc in {letter}: cannot be read - check "
+                              f"it is label side up and clean",
+                              f"{APP} - disc cannot be read")
             if gui:
                 # no carriage-return spinner to redraw: report occasionally instead
                 if time.time() - said > 20:
@@ -4627,6 +5450,64 @@ def wait_for_disc(letter, poll=3.0, timeout=None, settings=None, reason=None):
                 sys.stdout.flush()
             i += 1
             time.sleep(poll)
+    finally:
+        waiting_on_user("")
+
+
+# How often to look for a drive that is not plugged in. optical_letters_fast
+# asks the mount manager, not the device, so this costs nothing.
+DRIVE_WAIT_POLL = 10
+# And how long before a letter that did not turn out to be a drive is asked
+# about again - see wait_for_a_drive.
+DRIVE_REASK = 120
+
+
+def wait_for_a_drive(settings, minutes=0):
+    """Block until an optical drive is plugged in; its letter, or None.
+
+    None when `minutes` (0 = for ever) pass without one, or on Stop. Looked
+    for with optical_letters_fast - a letter appearing in the mount manager's
+    table, which touches no device - then settled with pick_drive, which
+    does the full query once there is something to ask.
+    """
+    start = time.time()
+    said = 0.0
+    # LETTERS ALREADY ASKED ABOUT AND FOUND NOT TO BE A DRIVE. Found in
+    # review 23 Nov: optical_letters_fast counts a disc image somebody else
+    # mounted (it can only drop this process's own), list_drives does not,
+    # so with one attached this ran the full drive query and logged "No
+    # optical drive detected" every thirteen seconds for as long as it
+    # waited. A new letter is asked about at once; one already asked about
+    # again every DRIVE_REASK seconds, because a real drive can still be
+    # attaching the first time it is asked.
+    asked = {}
+    waiting_on_user("Auto-rip: plug the optical drive in", attention=True)
+    info("Waiting for an optical drive to be plugged in"
+         + (f" (giving up after {minutes} min)." if minutes else "."))
+    try:
+        while True:
+            if cancel_requested():
+                return None
+            letters = set(optical_letters_fast())
+            asked = {k: t for k, t in asked.items() if k in letters}
+            if any(time.time() - asked.get(x, 0.0) >= DRIVE_REASK
+                   for x in letters):
+                time.sleep(3.0)             # let Windows finish attaching it
+                letter = pick_drive(settings, need_media=False)
+                if letter:
+                    ok(f"An optical drive is here: {letter}:")
+                    return letter
+                asked.update({x: time.time() for x in letters})
+            if minutes and time.time() - start > minutes * 60:
+                info(f"No optical drive for {minutes} minutes - not starting "
+                     f"the run.")
+                return None
+            if time.time() - said > 300:
+                if said:
+                    info(f"Still waiting for an optical drive "
+                         f"({human_time(time.time() - start)} so far)")
+                said = time.time()
+            time.sleep(DRIVE_WAIT_POLL)
     finally:
         waiting_on_user("")
 
@@ -4820,11 +5701,8 @@ def sidecar_disc_for(path):
     except OSError:
         return None, None
     for sc in cands:
-        try:
-            data = json.loads(sc.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeDecodeError):
-            continue
-        if not isinstance(data, dict) or not isinstance(data.get("disc"), dict):
+        data = read_json_object(sc)
+        if not isinstance(data.get("disc"), dict):
             continue
         outs = (data.get("result") or {}).get("out") or []
         if any(Path(str(o)).name == path.name for o in outs):
@@ -4919,6 +5797,7 @@ def out_dir_for(settings, kind):
              "dvd": ("video.dvd_out_dir", "video.out_dir"),
              "bluray": ("video.bluray_out_dir", "video.out_dir"),
              "data": ("data.out_dir",),
+             "burn": ("burn.out_dir",),
              "mixed": ("audio.out_dir",)}.get(kind, ("video.out_dir",))
     general = str(sget(settings, "general.out_dir", "") or "").strip()
     general = os.path.expandvars(os.path.expanduser(general)) if general else ""
@@ -4939,8 +5818,54 @@ def out_dir_for(settings, kind):
     return Path(chosen)
 
 
+# WHY THE LAST REFUSAL FOR ROOM HAPPENED, for the auto-rip deciding what to
+# do next: (folder, bytes needed, bytes free - or None when the drive it is on
+# is not there). Empty when nothing refused. A tuple, reassigned rather than
+# changed, so it is not one more container for the module-state guard.
+#
+# MEASURED 22 Nov: a refusal for room looked to the auto-rip exactly like a
+# disc that would not read, so it tried again and then started the salvage
+# ladder - which would have written a 44 GB image of a healthy disc onto a
+# system drive with 52.7 GB free, and run out at the film an hour later.
+SPACE_SHORT = ()
+# How often a run waiting for room looks again.
+SPACE_POLL_SECONDS = 10
+
+
+def destination_room(folder):
+    """(free bytes, root) for the drive a folder is on, or (None, root) when
+    that drive is not there - an external one unplugged, a share offline.
+
+    THE NEAREST FOLDER THAT EXISTS, not the one being written to: a rip into
+    a freshly-named folder writes where nothing exists yet. But not past the
+    drive: an unplugged E: has no folder to find, and that used to come out
+    as "free unknown, go ahead".
+    """
+    at = Path(folder)
+    for cand in (at, *at.parents):
+        try:
+            return shutil.disk_usage(str(cand)).free, at.anchor or str(cand)
+        except OSError:
+            continue
+    return None, at.anchor or str(at)
+
+
+def drive_name(root):
+    """"E: (DATA)" for a drive root, so a message says which drive - an
+    external one swaps letters, and its label is what somebody recognises."""
+    root = str(root or "")
+    if len(root) >= 2 and root[1] == ":" and os.name == "nt":
+        try:
+            label = _volume_facts_now(root[0])[0]
+        except Exception:                                        # noqa: BLE001
+            label = ""
+        return f"{root[:2]} ({label})" if label else root[:2]
+    return root or "the output drive"
+
+
 def check_space(out_dir, needed_bytes, what):
-    """False when there is not room and nobody said to go anyway.
+    """False when there is not room and nobody said to go anyway, or the drive
+    it would go on is not there at all. A refusal is recorded in SPACE_SHORT.
 
     THE NEAREST FOLDER THAT EXISTS, not the one being written to.
     disk_usage raises on a path that is not there yet, and this returned True
@@ -4949,29 +5874,87 @@ def check_space(out_dir, needed_bytes, what):
     not exist until the rip creates it. Walking up finds the volume, which is
     what the free figure is about anyway.
     """
-    at = Path(out_dir)
-    free = None
-    for cand in (at, *at.parents):
-        try:
-            free = shutil.disk_usage(str(cand)).free
-            break
-        except OSError:
-            continue
+    global SPACE_SHORT
+    free, root = destination_room(out_dir)
     if free is None:
-        return True
+        err(f"Not starting {what}: {out_dir} is on {drive_name(root)}, and "
+            f"that drive is not connected. Connect it, or point the output "
+            f"somewhere else.")
+        SPACE_SHORT = (str(out_dir), int(needed_bytes or 0), None)
+        return False
     if needed_bytes and free < needed_bytes * 1.05:
         warn(f"Low disk space for {what}: need ~{human_size(needed_bytes)}, "
-             f"free {human_size(free)} at {out_dir}")
+             f"free {human_size(free)} at {out_dir} on {drive_name(root)}")
         # ASSUME_YES IS NOT "GO ANYWAY" HERE, and that is deliberate: running
         # a disc out of space wastes the drive time and leaves a part file.
         # But ask_yn returns its default under --yes, so unattended runs got
         # the refusal with no line saying a refusal was what happened.
-        if ASSUME_YES:
-            err(f"Not starting: {human_size(needed_bytes - free)} short. "
-                f"Free some space, or point the output somewhere else.")
+        if ASSUME_YES or not ask_yn("Continue anyway?", False):
+            if ASSUME_YES:
+                err(f"Not starting: {human_size(needed_bytes - free)} short. "
+                    f"Free some space, or point the output somewhere else.")
+            SPACE_SHORT = (str(out_dir), int(needed_bytes), int(free))
             return False
-        return ask_yn("Continue anyway?", False)
     return True
+
+
+def wait_for_room(settings, name, short, wait_mins=0, letter=None):
+    """Hold an unattended run until its destination has room again - or its
+    drive is back. True to carry on (room, or the disc was taken out), False
+    when wait_mins ran out first or the run was stopped.
+
+    A pause and not a failure: the fix is somebody freeing space or plugging
+    a drive in, which they can do from anywhere once they are told - so they
+    are told (needs_answer: the sound, the popup, the email), and the rip
+    starts again by itself the moment there is room.
+    """
+    folder, need, free = short
+    _f, root = destination_room(folder)
+    where = drive_name(root)
+    if free is None:
+        msg = (f"{name} is waiting: {folder} is on {where}, which is not "
+               f"connected. Connect it and the rip starts by itself.")
+    else:
+        msg = (f"{name} is waiting for room on {where}: it needs "
+               f"~{human_size(need)} and {human_size(free)} is free. Free "
+               f"some space and the rip starts by itself.")
+    warn(msg)
+    riplog("space_wait", folder=str(folder), need=int(need),
+           free=None if free is None else int(free))
+    alert(settings, "needs_answer", msg, f"{APP} - waiting for room")
+    began = said = time.time()
+    # AN ATTENTION WAIT, audited 23 Nov. Nothing but a person can free the
+    # space, and as a plain wait it reached the card and the status bar and
+    # nothing else - the strip went on showing the aborted attempt's numbers
+    # and the taskbar a bar that was not moving.
+    waiting_on_user(f"Waiting for room on {where}", attention=True)
+    try:
+        while True:
+            if cancel_requested():
+                return False
+            if letter and not disc_present(letter):
+                info(f"{name} was taken out while it waited for room.")
+                return True
+            got, _root = destination_room(folder)
+            if got is not None and got >= need * 1.05:
+                ok(f"{where} has {human_size(got)} free now - starting {name} "
+                   f"again.")
+                riplog("space_back", free=int(got),
+                       seconds=round(time.time() - began, 1))
+                return True
+            if wait_mins and time.time() - began > wait_mins * 60:
+                err(f"No room on {where} after {wait_mins} minutes, so the "
+                    f"run stops here. {name} is still in the drive.")
+                return False
+            if time.time() - said > 300:
+                said = time.time()
+                info(f"Still waiting for room on {where} - "
+                     + ("not connected" if got is None else
+                        f"{human_size(got)} free of ~{human_size(need)}")
+                     + f" ({human_time(time.time() - began)} so far).")
+            time.sleep(SPACE_POLL_SECONDS)
+    finally:
+        waiting_on_user("")
 
 
 def hash_file(path, algo="sha256"):
@@ -5397,6 +6380,19 @@ def video_with(v, over):
     return out
 
 
+_STAGING_RE = re.compile(r" - STAGING(?: \d+)? - DO NOT TOUCH$")
+
+
+def in_staging(path):
+    """Is this inside a rip's staging folder - "<film> - STAGING - DO NOT
+    TOUCH", or a numbered "STAGING 2" one beside it? Those hold a title
+    MakeMKV may still be writing, and they are removed when the rip ends."""
+    try:
+        return any(_STAGING_RE.search(part) for part in Path(path).parts)
+    except (TypeError, ValueError):
+        return False
+
+
 def encode_targets(inputs, v, recurse=True, force=False, overrides=None):
     """Expand files and folders into (todo, skipped) for a batch encode.
 
@@ -5426,23 +6422,35 @@ def encode_targets(inputs, v, recurse=True, force=False, overrides=None):
         if key in seen:
             continue
         seen.add(key)
-        # Which target a file belongs to is origin_of's decision, not "whichever
-        # of them listed it first". Naming a folder and then one film inside it
-        # puts that film in the queue twice, and the first time is under the
-        # folder - so reading the override off the queue quietly ignored every
-        # more-specific thing anybody said.
-        vv = video_with(v, (overrides or {}).get(origin_of(p, inputs))
-                        if overrides else None)
         if not p.exists():
             skipped.append((p, "not found"))
-        elif p.suffix.lower() not in VIDEO_EXT:
+            continue
+        if p.suffix.lower() not in VIDEO_EXT:
             continue                        # not a video; silently ignored
-        elif looks_encoded(p):
+        # A RIP STILL BEING WRITTEN. Found in review 23 Nov: an encode can
+        # start beside a rip now, its folder picker defaults to the rips
+        # folder, and this walk took the title MakeMKV was halfway through
+        # writing in "<film> - STAGING - DO NOT TOUCH" - to encode a
+        # truncated film inside a folder the rip's cleanup removes.
+        if in_staging(p):
+            skipped.append((p, "a rip still being written"))
+            continue
+        if looks_encoded(p):
             skipped.append((p, "already an encode of something else"))
-        elif not force and encode_already_there(encode_output_for(p, vv)):
-            skipped.append((p, f"{encode_output_for(p, vv).name} already there"))
-        else:
-            todo.append(p)
+            continue
+        if not force:
+            # Which target a file belongs to is origin_of's decision, not
+            # "whichever of them listed it first". Naming a folder and then one
+            # film inside it puts that film in the queue twice, and the first
+            # time is under the folder - so reading the override off the queue
+            # quietly ignored every more-specific thing anybody said.
+            vv = video_with(v, overrides.get(origin_of(p, inputs))
+                            if overrides else None)
+            outp = encode_output_for(p, vv)
+            if encode_already_there(outp):
+                skipped.append((p, f"{outp.name} already there"))
+                continue
+        todo.append(p)
     return todo, skipped
 
 
@@ -5482,6 +6490,42 @@ def cmd_encode_batch(settings, inputs, recurse=True, force=False,
     if not todo:
         warn("Nothing to encode.")
         return 0
+    # THE CPU'S FILMS TO THE CPU LANE, asked for 23 Nov. A 4K HDR film in this
+    # list would hold the GPU lane for hours while the HD films behind it wait
+    # for an encoder that is sitting idle. They go as ONE job - one summary,
+    # one email - and the rest carry on here. Only on the GPU lane's own
+    # worker: a batch from the command line, or one already in the CPU lane,
+    # keeps its list whole. encode_lane says whether there is a GPU at all.
+    if thread_base() == BG_THREAD_NAME:
+        side, keep = [], []
+        for p in todo:
+            ov = dict((overrides or {}).get(origin_of(p, inputs)) or {})
+            here = settings
+            if ov:
+                here = deepcopy(settings)
+                for k, val in ov.items():
+                    if k != "replace":
+                        sset(here, k, val)
+            (side if encode_lane(here, p) == CPU_LANE else keep).append(p)
+        if side:
+            sub_ov = {str(p): dict((overrides or {}).get(origin_of(p, inputs))
+                                   or {}) for p in side}
+            sub_ov = {k: val for k, val in sub_ov.items() if val} or None
+            sub_in = [str(p) for p in side]
+            info(f"{_plural(len(side), 'film')} for the CPU lane - HDR, so a "
+                 f"software encoder - while the GPU takes the rest: "
+                 + ", ".join(p.name for p in side[:3])
+                 + (" ..." if len(side) > 3 else ""))
+            BG.submit(f"encode {_plural(len(side), 'film')} on the CPU",
+                      lambda: cmd_encode_batch(settings, sub_in, recurse=False,
+                                               force=force, replace=replace,
+                                               overrides=sub_ov),
+                      lane=CPU_LANE)
+            todo = keep
+            if not todo:
+                info("Every film here is for the CPU lane; it carries on "
+                     "there.")
+                return 0
     total_in = sum(p.stat().st_size for p in todo)
     info(f"{len(todo)} file(s), {human_size(total_in)} in.")
     if replace == "recycle":
@@ -5551,12 +6595,114 @@ def cmd_encode_batch(settings, inputs, recurse=True, force=False,
                                       else "deleted") + ")"))
         return 0
     done, failed = [], []
-    src_total = dst_total = freed = 0
-    removed = 0
+    tally = {"src": 0, "dst": 0, "freed": 0, "removed": 0}
+    tally_lock = threading.Lock()
     read_so_far = 0
     started = time.time()
+    # ONE ENCODER, KEPT BUSY. See video.batch_overlap: the next film is
+    # prepared while this one's video pass runs, and this one is finished
+    # while the next one's runs. Only the video passes ever queue for the
+    # encoder; nothing else here waits for it.
+    overlap = (bool(sget(settings, "video.batch_overlap", True))
+               and len(todo) > 1)
+    if overlap:
+        info("Overlapping the films: each one is prepared during the previous "
+             "one's video pass and finished during the next one's.")
+
+    def settings_for(p):
+        """This film's own settings - a copy, so they cannot leak."""
+        ov = dict((overrides or {}).get(origin_of(p, inputs)) or {})
+        drop = ov.pop("replace", replace)
+        here = settings
+        if ov:
+            here = deepcopy(settings)
+            for k, val in ov.items():
+                sset(here, k, val)
+        return here, drop, ov
+
+    def record(p, in_size, out):
+        """One film's result, announced the moment it is known.
+
+        From whichever thread finished it - in an overlapped batch that is
+        the helper doing the mux, while the next film's video pass runs - so
+        "DONE" lands when the film exists rather than when the next one's
+        picture is done.
+        """
+        # Announced per file, the same way a disc finishing is: the front
+        # end draws its tally and its blink from these, and an unattended
+        # batch that only reported at the very end would look like one
+        # enormous silent job.
+        if out is None:
+            with tally_lock:
+                failed.append(p)
+            bg_finished(p.stem, error="the encode failed", keep_stage=True)
+            alert(settings, "failure", f"Encode failed: {p.name}",
+                  f"{APP} - failed", facts={"name": p.stem})
+            return
+        try:
+            out_size = out.stat().st_size
+        except OSError:
+            out_size = 0
+        with tally_lock:
+            done.append((p, out))
+            tally["src"] += in_size
+            tally["dst"] += out_size
+            # Asked of the disk rather than assumed from the flag: the
+            # encode is only allowed to remove an original it has proved
+            # itself against, so which ones actually went is a fact about
+            # the filesystem now, not about what was requested.
+            if not p.exists():
+                tally["removed"] += 1
+                tally["freed"] += in_size
+        bg_finished(p.stem, out=out.name, keep_stage=True)
+        alert(settings, "rip_finished",
+              f"Encoded {p.name} ({human_size(out_size)})",
+              f"{APP} - finished", facts={"name": p.stem})
+
+    def finish_and_record(job, p, in_size):
+        out = encode_finish(job)
+        record(p, in_size, out)
+        return out
+
+    def waited(helper, label):
+        """A helper's result, with its bar on the main one while it is the
+        only thing happening - see adopt_lane."""
+        if helper.done():
+            return helper.wait()
+        bar = Progress(label[:44], settings=settings, show_header=False,
+                       use_job_total=False, cues=False, run_at=0.0)
+        adopt_lane(helper.lane)
+        try:
+            while not helper.done():
+                st = lane_state(helper.lane)
+                bg_stage(st.get("stage") or "preparing",
+                         st.get("what") or "")
+                if st.get("frac") is not None:
+                    bar.update(st["frac"], label=st.get("label") or label)
+                time.sleep(0.25)
+        finally:
+            adopt_lane("")
+            bar.done()
+        return helper.wait()
+
+    def drop_job(job):
+        """A prepared film that will not run: its scratch is not owed."""
+        for t, _c in (getattr(job, "aud_jobs", None) or []):
+            forget_scratch(t)
+
+    ahead = None        # Alongside preparing the next film, and which one
+    ahead_p = None
+    behind = None       # Alongside finishing the last film
     was_deferred = SHUTDOWN_DEFERRED
-    SHUTDOWN_DEFERRED = True    # at the end of the batch, not after each file
+    # ONLY OFF THE BACKGROUND LANES. Two batches run at once since the CPU
+    # lane, and a global saved and restored by both interleaves: found in
+    # review 23 Nov, the GPU half restored False while the CPU half still
+    # held it, or the CPU half restored a True the GPU half had set and left
+    # it stuck. On a lane, maybe_shutdown's own check for other work running
+    # is what stops a shutdown mid-encode.
+    _holds_shutdown = not on_bg_thread()
+    if _holds_shutdown:
+        SHUTDOWN_DEFERRED = True    # at the end of the batch, not each file
     try:
         for i, p in enumerate(todo, 1):
             if cancel_requested():
@@ -5573,7 +6719,26 @@ def cmd_encode_batch(settings, inputs, recurse=True, force=False,
             #
             # Only when this IS the background thread. Run from the CLI in the
             # foreground there is no queue to stand aside for.
-            if on_bg_thread():
+            #
+            # AND NOTHING OF THIS BATCH RUNS BESIDE IT. The helpers are let
+            # finish first, so "nothing is half-done" is still true when the
+            # budging job starts; a prepared film stays prepared.
+            #
+            # THE GPU LANE ONLY. Found in review 23 Nov: on_bg_thread() is
+            # true on the CPU lane too since it was added, and the front of
+            # the line belongs to the GPU worker - a CPU-lane batch took a
+            # rip's tail and ran it beside the GPU's own encode, then wrote
+            # the GPU worker's _running back after that worker had cleared
+            # it, so pending() said 1 for ever and the auto-rip's last drain
+            # never returned.
+            _gpu_lane = thread_base() == BG_THREAD_NAME
+            if _gpu_lane and not BG.hot.empty():
+                if behind is not None:
+                    waited(behind, "finishing the last film")
+                    behind = None
+                if ahead is not None:
+                    waited(ahead, f"preparing {ahead_p.name}")
+            if _gpu_lane:
                 _budged = BG.drain_hot()
                 if _budged:
                     info(f"Carrying on with the batch - {_budged} job(s) "
@@ -5594,46 +6759,63 @@ def cmd_encode_batch(settings, inputs, recurse=True, force=False,
                     run_start=started)
             # Whatever was asked for this particular film. A copy, so one
             # item's settings cannot leak into the next one's.
-            ov = dict((overrides or {}).get(origin_of(p, inputs)) or {})
-            drop = ov.pop("replace", replace)
-            here = settings
+            here, drop, ov = settings_for(p)
             if ov:
-                here = deepcopy(settings)
-                for k, val in ov.items():
-                    sset(here, k, val)
                 say(col("      its own settings: "
                         + ", ".join(f"{k.split('.')[-1]} = {val}"
                                     for k, val in sorted(ov.items())), C.DIM))
-            out = encode_file(here, p, replace_input=drop)
-            # Announced per file, the same way a disc finishing is: the front
-            # end draws its tally and its blink from these, and an unattended
-            # batch that only reported at the very end would look like one
-            # enormous silent job.
-            read_so_far += in_size      # off the list either way
-            if out is None:
-                failed.append(p)
-                alert(settings, "failure", f"Encode failed: {p.name}",
-                      f"{APP} - failed", facts={"name": p.stem})
+            if ahead is not None and ahead_p == p:
+                job = waited(ahead, f"preparing {p.name}")
             else:
-                done.append((p, out))
-                src_total += in_size
-                try:
-                    dst_total += out.stat().st_size
-                except OSError:
-                    pass
-                # Asked of the disk rather than assumed from the flag: the
-                # encode is only allowed to remove an original it has proved
-                # itself against, so which ones actually went is a fact about
-                # the filesystem now, not about what was requested.
-                if not p.exists():
-                    removed += 1
-                    freed += in_size
-                alert(settings, "rip_finished",
-                      f"Encoded {p.name} ({human_size(out.stat().st_size)})",
-                      f"{APP} - finished", facts={"name": p.stem})
+                job = encode_prepare(here, p, replace_input=drop)
+            ahead = ahead_p = None
+            if job is None:
+                read_so_far += in_size  # off the list either way
+                record(p, in_size, None)
+                continue
+            nxt = todo[i] if i < len(todo) else None
+            if overlap and nxt is not None:
+                n_here, n_drop, _n_ov = settings_for(nxt)
+                info(f"Preparing {nxt.name} alongside.")
+                ahead = Alongside("next", encode_prepare, n_here, nxt,
+                                  replace_input=n_drop)
+                ahead_p = nxt
+            ran = encode_run(job)
+            read_so_far += in_size      # off the list either way
+            if behind is not None:
+                # Almost always long finished: a mux is a minute, a video
+                # pass is most of an hour. Waited for here so there is never
+                # more than one film behind.
+                waited(behind, "finishing the last film")
+                behind = None
+            if not ran:
+                record(p, in_size, None)
+                continue
+            if overlap and nxt is not None:
+                behind = Alongside("finish", finish_and_record, job, p,
+                                   in_size)
+            else:
+                finish_and_record(job, p, in_size)
+        if behind is not None:
+            waited(behind, "finishing the last film")
+            behind = None
     finally:
-        SHUTDOWN_DEFERRED = was_deferred
+        # A cancel or a crash leaves the helpers to be waited for, never
+        # abandoned: the finish one may be holding a half-written mux.
+        for h in (behind, ahead):
+            if h is None:
+                continue
+            try:
+                got = h.wait()
+                if h is ahead and got is not None:
+                    drop_job(got)
+            except BaseException:                                # noqa: BLE001
+                pass
+        if _holds_shutdown:
+            SHUTDOWN_DEFERRED = was_deferred
         job_reset(number=0)
+    src_total, dst_total = tally["src"], tally["dst"]
+    removed, freed = tally["removed"], tally["freed"]
     took = time.time() - started
     say("")
     (ok if not failed else warn)(
@@ -6000,6 +7182,41 @@ def better_disc_name(disc, offered=(), root=None):
 _NAMED = {}         # (letter, raw label, size) -> (name, source)
 
 
+def label_cut_from(label, offered):
+    """The disc's own title when its volume label is that title cut off
+    partway through a word, else None.
+
+    MEASURED 22 Nov: BOURNE_IDENT and BOURNE_SUPREM, Universal's labels for
+    The Bourne Identity and The Bourne Supremacy, which MakeMKV read whole
+    from the disc's own metadata - the films came out as "Bourne Ident.mkv".
+    A label is a title cut short only when it stops INSIDE a word: one that
+    simply has fewer words - MARVEL_STUDIOS_SHANG_CHI against "Marvel Studios'
+    Shang-Chi - Blu-Ray" - is a label somebody chose, and a title's trailing
+    " - Blu-Ray" is no improvement on it. The name is the title up to the
+    word the label broke off in, so nothing after it comes along.
+    """
+    def norm(w):
+        return re.sub(r"['\u2019]", "", w).lower()
+
+    lab = [norm(w) for w in re.findall(r"[A-Za-z0-9]+(?:['\u2019][A-Za-z]+)?",
+                                       str(label or "").replace("_", " "))]
+    if not lab:
+        return None
+    for title in offered or ():
+        text = str(title or "")
+        toks = list(re.finditer(r"[A-Za-z0-9]+(?:['\u2019][A-Za-z]+)?", text))
+        words = [norm(m.group(0)) for m in toks]
+        start = 1 if words[:1] == ["the"] and lab[:1] != ["the"] else 0
+        got = words[start:]
+        if len(got) < len(lab):
+            continue
+        last = len(lab) - 1
+        if (got[:last] == lab[:last] and got[last] != lab[last]
+                and got[last].startswith(lab[last])):
+            return text[:toks[start + last].end()].strip()
+    return None
+
+
 def name_disc(disc, settings=None, offered=(), root=None):
     """Put a sensible name on the disc dict, if its own label is not one.
 
@@ -6011,6 +7228,13 @@ def name_disc(disc, settings=None, offered=(), root=None):
     drive poll and reaching for VIDEO_TS.IFO spins the disc up."""
     if settings is not None and not sget(settings, "general.smart_disc_names",
                                         True):
+        return disc
+    cut = label_cut_from(disc.get("label"), offered)
+    if cut:
+        info(f"Disc label {disc.get('label')!r} is the disc's own title cut "
+             f"short; calling it {cut!r}")
+        disc.setdefault("raw_label", disc.get("label") or "")
+        disc["label"], disc["label_from"] = cut, "the disc's own title"
         return disc
     if disc.get("type") in ("none", "unreadable") or not looks_nameless(
             disc.get("label")):
@@ -6046,10 +7270,14 @@ def _mm_csv(line, prefix):
         return []
 
 
-def mm_drive_index(makemkv, letter):
+def mm_drive_index(makemkv, letter, timeout=None):
+    """MakeMKV's index for the drive at `letter`, or None. `timeout` bounds
+    the listing for a caller that runs it mid-salvage, on a drive that has
+    only just come back - see libredrive_reenable."""
     rc, out = mm_run([makemkv, "-r", "--cache=1", "info", "disc:9999"],
-                  mode="capture", ignore_rc=True, readonly=True)
-    for line in out.splitlines():
+                  mode="capture", ignore_rc=True, readonly=True,
+                  timeout=timeout)
+    for line in (out or "").splitlines():
         if line.startswith("DRV:"):
             f = _mm_csv(line, "DRV:")
             if len(f) >= 7 and f[6].upper().startswith(letter.upper()):
@@ -6170,6 +7398,8 @@ def mm_scan(makemkv, disc_index, min_length, settings=None):
                     st["lang_name"] = val
                 elif attr == "6":
                     st["codec"] = val
+                elif attr == "14" and val.isdigit():
+                    st["channels"] = int(val)
     tl = sorted(titles.values(), key=lambda t: t["id"])
     # Whether this disc needs Blu-ray Java, and whether MakeMKV had any. Taken
     # from MakeMKV's own messages because nothing else is reliable: the obvious
@@ -6572,6 +7802,103 @@ def contained_feature_pick(best, titles, label):
     return [inner["id"]]
 
 
+# THE SAME FILM CAN BE AUTHORED TWICE WITH DIFFERENT SOUND, and size cannot
+# tell them apart. MEASURED on Lady and the Tramp (Diamond Edition), 8 Sep,
+# whose encode came out with one lossy stereo track:
+#
+#   title 3  00051.mpls  1:16:23  24,015,144,960 B  clips [51]
+#            DTS-HD MA 7.1, DTS 5.1, DTS-HD MA 3.0, DTS 3.0, DD 5.1 x2
+#   title 4  00052.mpls  1:16:23  24,015,144,960 B  clips [51]       DD 2.0
+#   title 6  00532.mpls  1:16:28  24,021,411,840 B  clips [431, 51]  DD 2.0
+#
+# Title 6 is a five-second clip ahead of the film, the logo-topped variant
+# contained_feature deliberately leaves alone (it has more chapters, not
+# fewer). It is 6 MB larger and 5 s longer, so "largest" and "main" both took
+# it - and it carries one Dolby Digital stereo track where the film's own
+# playlist has the 7.1. MakeMKV sizes a title by its clips, so the missing
+# soundtrack never shows in the byte count.
+#
+# So among presentations of the SAME footage - one's clips inside the other's
+# (or equal) and the runtime within SAME_FOOTAGE_SHARE - the one whose best
+# audio is lossless when the other's is not, or has more channels, is the
+# film. Nothing else is weighed: a variant with an extra commentary track is
+# still the same soundtrack, and track counts alone decide nothing.
+SAME_FOOTAGE_SHARE = 0.97
+LOSSLESS_AUDIO_CODECS = ("dts-hd ma", "truehd", "lpcm", "flac", "pcm")
+
+
+def soundtrack_rank(t):
+    """(any lossless track, most channels in any track) for a scanned title.
+
+    (False, 0) when the scan listed no audio, which never beats anything."""
+    lossless, channels = False, 0
+    for st in t.get("streams") or ():
+        if str(st.get("type") or "").lower() != "audio":
+            continue
+        codec = str(st.get("codec") or "").lower()
+        if any(codec.startswith(c) for c in LOSSLESS_AUDIO_CODECS):
+            lossless = True
+        try:
+            channels = max(channels, int(st.get("channels") or 0))
+        except (TypeError, ValueError):
+            pass
+    return lossless, channels
+
+
+def soundtrack_words(t):
+    """'DTS-HD MA 8ch, DTS 6ch' - the audio a title carries, for a log line."""
+    parts = [f"{st.get('codec') or '?'} {st.get('channels') or '?'}ch"
+             for st in t.get("streams") or ()
+             if str(st.get("type") or "").lower() == "audio"]
+    return ", ".join(parts[:4]) + (", ..." if len(parts) > 4 else "") or "no audio"
+
+
+def fuller_soundtrack_feature(best, titles):
+    """The title showing `best`'s footage with clearly better sound, or None."""
+    mine = set(best.get("segments") or ())
+    dur = best.get("dur_s") or 0
+    if not mine or dur <= 0:
+        return None
+    floor = soundtrack_rank(best)
+    found = []
+    for t in titles:
+        if t["id"] == best["id"]:
+            continue
+        segs = set(t.get("segments") or ())
+        other = t.get("dur_s") or 0
+        if not segs or not (segs <= mine or mine <= segs):
+            continue
+        if min(other, dur) < max(other, dur) * SAME_FOOTAGE_SHARE:
+            continue
+        if soundtrack_rank(t) > floor:
+            found.append(t)
+    if not found:
+        return None
+    # The fullest soundtrack; between equals, the longer presentation, which
+    # is what the pick by size or length would have preferred anyway.
+    return max(found, key=lambda t: (soundtrack_rank(t), t.get("dur_s") or 0,
+                                     t.get("bytes") or 0))
+
+
+def fuller_soundtrack_pick(picked, titles, label):
+    """`picked` ([id]) with the same footage's fuller soundtrack swapped in,
+    having said so; `picked` itself when there is none."""
+    if len(picked) != 1:
+        return picked
+    best = next((t for t in titles if t["id"] == picked[0]), None)
+    if best is None:
+        return picked
+    top = fuller_soundtrack_feature(best, titles)
+    if top is None:
+        return picked
+    info(f"{label} title: {best['id']} ({best.get('duration', '?')}) - but it "
+         f"carries {soundtrack_words(best)}, and title {top['id']} "
+         f"({top.get('duration', '?')}) is the same footage with "
+         f"{soundtrack_words(top)}. Taking title {top['id']}. "
+         f"titles = {best['id']} rips the other one.")
+    return [top["id"]]
+
+
 def select_titles(scan, spec, settings=None):
     titles = scan["titles"]
     if not titles:
@@ -6589,9 +7916,11 @@ def select_titles(scan, spec, settings=None):
         # it alone: a play-everything title carries every episode's chapters,
         # so no episode inside it is the more finely chaptered. MEASURED over
         # the 159 scans in logs/ - X-Men is the only title it takes back.
-        return (higher_rate_pick(best, titles, "Longest")
-                or contained_feature_pick(best, titles, "Longest")
-                or [best["id"]])
+        picked = (higher_rate_pick(best, titles, "Longest")
+                  or contained_feature_pick(best, titles, "Longest"))
+        if picked:
+            return fuller_soundtrack_pick(picked, titles, "Picked")
+        return fuller_soundtrack_pick([best["id"]], titles, "Longest")
     if spec == "largest":
         # by byte count, not duration: on a disc of extras the feature is the
         # one title that is gigabytes while everything else is megabytes
@@ -6632,7 +7961,10 @@ def select_titles(scan, spec, settings=None):
         took = (higher_rate_pick(best, sized, "Largest")
                 or contained_feature_pick(best, sized, "Largest"))
         if took:
-            return took
+            return fuller_soundtrack_pick(took, sized, "Picked")
+        swapped = fuller_soundtrack_pick([best["id"]], sized, "Largest")
+        if swapped != [best["id"]]:
+            return swapped
         info(f"Largest title: {best['id']} ({human_size(best['bytes'])}, "
              f"{best.get('duration', '?')})")
         if runner and best["bytes"] < runner * 1.5:
@@ -6810,7 +8142,7 @@ def mm_progress_parser(prog, watch=None, settings=None, stage_alerts=False,
             if trace:
                 log(f"    | PRGV cur={cur} tot={tot} max={mx} moved={moved} "
                     f"shown={frac*100:.1f}%")
-            if timeline is not None:
+            if timeline is not None and timeline.due():
                 # The bytes come from the same size_source the bar already uses,
                 # so this costs one stat() per sample interval and nothing else.
                 got = None
@@ -7087,7 +8419,7 @@ def makemkv_debug_flag(settings, force=False):
     that something already went wrong. Costs a file."""
     if not (force or sget(settings, "video.makemkv_debug")):
         return []
-    logdir = (SCRIPT_DIR if portable_mode() else APPDATA_DIR) / "logs"
+    logdir = log_dir()
     logdir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     return [f"--debug={logdir / f'makemkv-{stamp}.log'}"]
@@ -7337,12 +8669,11 @@ def mm_rip_title(makemkv, disc_index, title_id, out_dir, min_length, extra_args,
                                  reads_disc=True) if settings else None)
     tl = None
     if settings and sget(settings, "general.timeline", True):
-        logdir = (SCRIPT_DIR if portable_mode() else APPDATA_DIR) / "logs"
+        logdir = log_dir()
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         tl = RipTimeline(logdir / f"timeline-{stamp}-title{title_id}.csv",
                          label=f"title {title_id}, cache={cache_mb} MB, "
                                f"source {mm_source(disc_index)}")
-        tl.baseline_blocks((cdrom_bad_blocks() or {}).get("total"))
     parser = mm_progress_parser(prog, watch, settings, stage_alerts=True,
                                 stage_said=("scan_done",), timeline=tl)
     try:
@@ -7389,7 +8720,27 @@ def mm_rip_title(makemkv, disc_index, title_id, out_dir, min_length, extra_args,
            read_errors=len(LAST_MM.get("reads") or []),
            kind=read_error_kind_of_last())
     report_makemkv_failure(out, rc, settings)
+    note_destination_trouble(out, out_dir)
     return None
+
+
+# What Windows and MakeMKV say when the drive being written to fills up.
+_DEST_FULL_RX = re.compile(r"not enough (disk )?space|disk (is )?full|"
+                           r"no space left|insufficient (disk )?space", re.I)
+
+
+def note_destination_trouble(out, folder):
+    """Record in SPACE_SHORT when a failed write was the destination's fault:
+    the drive filled while MakeMKV wrote to it, or an external drive went
+    away mid-rip. True when it was."""
+    global SPACE_SHORT
+    free, _root = destination_room(folder)
+    if free is None or _DEST_FULL_RX.search(out or ""):
+        SPACE_SHORT = (str(folder), 0, free)
+        riplog("destination_trouble", folder=str(folder),
+               free=None if free is None else int(free))
+        return True
+    return False
 
 
 # What the last makemkvcon pass actually reported, for the caller that has to
@@ -7420,7 +8771,7 @@ LAST_MM = {"rc": None, "reads": [], "failed_files": [],
            "hash_failed": 0, "kind": None}
 
 
-def cdrom_bad_blocks(since_minutes=None):
+def cdrom_bad_blocks():
     """How many bad-block events Windows has logged against an optical drive.
 
     Event ID 7 from the `cdrom` provider, "The device has a bad block". Over one
@@ -7436,7 +8787,7 @@ def cdrom_bad_blocks(since_minutes=None):
 
     Returns None when the log cannot be read, which is not the same as zero.
     """
-    mins = int(since_minutes) if since_minutes else 360
+    mins = 360
     # Counted BY EVENT ID, because the ids mean opposite things and lumping
     # them together is the same mistake as calling every read error damage:
     #
@@ -7494,6 +8845,7 @@ def drive_os_events(since_minutes=10):
           "'Microsoft-Windows-Kernel-PnP/Configuration';"
           "StartTime=(Get-Date).AddMinutes(-%d)} -ErrorAction "
           "SilentlyContinue | Where-Object { $_.Message -match "
+          # DRIVE-TUNED(BU40N) drive_os_events: the PnP filter names this one drive's model -> take the model from Win32_CDROMDrive instead. See DRIVE-TUNING.md.
           "'CdRom|USBSTOR|BU40N' }; "
           "@($a) + @($b) | Sort-Object TimeCreated | ForEach-Object { "
           "$m = ([string]$_.Message -replace '[\\r\\n|]+', ' '); "
@@ -7581,7 +8933,7 @@ RIPLOG = None
 
 def riplog_dir():
     """Where the per-rip logs and the index live."""
-    return ((SCRIPT_DIR if portable_mode() else APPDATA_DIR) / "logs" / "rips")
+    return log_dir() / "rips"
 
 
 class RipLog:
@@ -7884,7 +9236,6 @@ class RipTimeline:
         # instead of a silently-never-fires default.
         self._crawl_since = None
         self._crawl_said = 0.0
-        self.blocks0 = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.fh = open(self.path, "w", encoding="utf-8", newline="")
@@ -7894,8 +9245,10 @@ class RipTimeline:
             log(f"could not open the rip timeline {self.path}: {e}")
             self.fh = None
 
-    def baseline_blocks(self, n):
-        self.blocks0 = n
+    def due(self):
+        """Would an unforced sample be written now? Asked first, so what it
+        would record is only measured when it will be."""
+        return self.fh is not None and time.time() - self.last >= self.every
 
     def sample(self, stage="", op="", frac=None, written=None, errors=0,
                kind="", blocks=None, note="", force=False):
@@ -8345,7 +9698,7 @@ def backup_shortfall(out):
     return {"files": files, "hash_failed": hash_failed, "failed": failed}
 
 
-def wait_for_manual_fix(settings, letter, minutes=None):
+def wait_for_manual_fix(settings, letter):
     """Give the person a window to do the things software cannot, then carry on.
 
     The manual moves - a different drive, a clean, a second USB plug - are more
@@ -8368,8 +9721,7 @@ def wait_for_manual_fix(settings, letter, minutes=None):
     than continue; "keypress" when someone said go; "timeout" otherwise; and
     "skipped" when the window is switched off or there is no drive to watch.
     """
-    if minutes is None:
-        minutes = sget(settings, "general.manual_window_minutes", 30)
+    minutes = sget(settings, "general.manual_window_minutes", 30)
     try:
         minutes = max(0, float(minutes))
     except (TypeError, ValueError):
@@ -8708,7 +10060,7 @@ def focus_side(side):
         FOCUS["seq"] += 1
 
 
-def focus_widen(hi, edges=()):
+def focus_widen(hi):
     """The span grew - a berth overshot and the next probe is further out.
 
     Asked for by name: "if the first jump still lands in error, zoom out so
@@ -8718,20 +10070,22 @@ def focus_widen(hi, edges=()):
         if not FOCUS["kind"]:
             return
         FOCUS["hi"] = max(FOCUS["hi"], int(hi))
-        if edges:
-            FOCUS["edges"] = tuple(FOCUS["edges"]) + tuple(
-                int(x) for x in edges)
         FOCUS["seq"] += 1
 
 
-def _merge_spans(runs):
+def _coalesce_spans(runs):
+    """(a, b) spans, sorted, with the overlapping and touching ones joined."""
     out = []
     for a, b in sorted(runs):
         if out and a <= out[-1][1]:
             out[-1] = (out[-1][0], max(out[-1][1], b))
         else:
             out.append((a, b))
-    return tuple(out[:512])
+    return out
+
+
+def _merge_spans(runs):
+    return tuple(_coalesce_spans(runs)[:512])
 
 
 def focus_verdict(held=(), lied=()):
@@ -8795,14 +10149,7 @@ def focus_result(ok, at=None, n=None):
         FOCUS["outcome"] = "good" if ok else "bad"
         if ok:
             a, b = FOCUS["at"], FOCUS["at"] + max(1, FOCUS["n"])
-            runs = list(FOCUS["got"]) + [(a, b)]
-            runs.sort()
-            out = []
-            for x, y in runs:
-                if out and x <= out[-1][1]:
-                    out[-1] = (out[-1][0], max(out[-1][1], y))
-                else:
-                    out.append((x, y))
+            out = _coalesce_spans(list(FOCUS["got"]) + [(a, b)])
             # BOUNDED. A berth read banks one sector at a time over as much as
             # 32 MB, and every one of them coalesces into the run beside it -
             # but a scattered island leaves separate runs, and the strip only
@@ -8944,6 +10291,7 @@ def clear_map_picture():
     MAP_PICTURE["span_total"] = 0
 
 
+# DRIVE-TUNED(BU40N) MediumGone: the MT1959 wedge - data handles refused, query handles fine, only power clears it -> what a lost medium looks like on this drive and bridge. See DRIVE-TUNING.md.
 class MediumGone(Exception):
     """The drive stopped being able to serve data at all, mid-run.
 
@@ -8961,6 +10309,7 @@ class MediumGone(Exception):
 # budget is for the disc that is mines all the way down, where continuing
 # just spends the drive. Measured on Gladiator D1: one loss at 25.12 GB ended
 # the whole run and left 16.5 GB of perfectly readable film untried.
+# DRIVE-TUNED(BU40N) DRIVE_LOSS_BUDGET: sized for a drive that wedged up to 5 times in one run (Harry Potter 6) -> how often this drive loses the medium. See DRIVE-TUNING.md.
 DRIVE_LOSS_BUDGET = 5
 
 # Sectors of clear berth to leave on each side of a range that has killed the
@@ -8968,6 +10317,7 @@ DRIVE_LOSS_BUDGET = 5
 # the block next to a mine is the next mine: run 3 resumed one block past its
 # killer and lost the drive again immediately. The berth stays recorded as
 # untried, and --retry-skipped is the deliberate way back in.
+# DRIVE-TUNED(BU40N) MINE_BERTH_SECTORS: berth width is disc damage; the price of a miss is a BU40N replug -> does this drive wedge on known killer ranges at all. See DRIVE-TUNING.md.
 MINE_BERTH_SECTORS = 16384
 
 # HOW MUCH RECOVERED GROUND EARNS A MAP SAVE, in sectors, independent of the
@@ -8979,11 +10329,13 @@ MINE_BERTH_SECTORS = 16384
 # 20 MB/s this drive manages on a healthy Blu-ray and half a minute at the
 # 1.5 MB/s the Crazy Rich Asians sweep collapsed to, so neither end of the
 # comparison is noise, and the collapse is caught within a minute of starting.
+# DRIVE-TUNED(BU40N) RATE_WINDOW_BYTES: ~1 s at this drive's ~20 MB/s, ~30 s at a 1.5 MB/s collapse -> healthy bulk rate and collapse rate. See DRIVE-TUNING.md.
 RATE_WINDOW_BYTES = 16 << 20
 # ...and the best window has to be a real rate before a quarter of it means
 # anything. The edge walks and the island probes read one sector at a time and
 # belong at 4.68 MB/s by construction, so the floor sits above them: without it
 # the first slow window of a bracket becomes its own baseline.
+# DRIVE-TUNED(BU40N) RATE_FLOOR_MBPS: set above this drive's 4.68 MB/s single-sector rate -> single-sector and bulk read rates. See DRIVE-TUNING.md.
 RATE_FLOOR_MBPS = 6.0
 # The shortest interval a window may be measured over. See the note in
 # _watch_rate: time.time() advances in 15.6 ms steps on Windows, and 16 MB
@@ -9011,6 +10363,7 @@ RATE_MIN_WINDOW_S = 0.01
 # 14.9 MB/s those are 311 s and 123 s. Even paying five seconds every sixteen
 # megabytes - far more often than it collapses - the tail costs about 400 s
 # instead of 2,610.
+# DRIVE-TUNED(BU40N) RATE_PAUSE_S: 0.14 MB/s on a fresh handle, 15.80 after 5 s idle (one run, Puss In Boots) -> collapse recovery against idle time, with the control arm. See DRIVE-TUNING.md.
 RATE_PAUSE_S = 5.0
 # How many CONSECUTIVE collapsed windows before the ladder does anything.
 #
@@ -9019,6 +10372,7 @@ RATE_PAUSE_S = 5.0
 # 16 MB window followed by a fast one; four took 89 to 256 s and are the drive
 # in a state. Two windows separates them, and it costs nothing because the
 # first window has already elapsed by the time it is judged.
+# DRIVE-TUNED(BU40N) COLLAPSE_WINDOWS: 7 of 13 collapses cleared in 1 s, 4 took 89-256 s -> this drive's collapse durations. See DRIVE-TUNING.md.
 COLLAPSE_WINDOWS = 2
 
 # THE SHORT PROBE, for the decision to LEAVE a slow band rather than to
@@ -9038,12 +10392,14 @@ COLLAPSE_WINDOWS = 2
 # collapses (0.06-0.34 MB/s) is a few hundred kilobytes and obviously slow.
 # The decision arrives in about two seconds either way, against the 246 s a
 # 16 MB window took to reach it.
+# DRIVE-TUNED(BU40N) SLOW_BAND_SECONDS: collapses read 0.06-0.34 MB/s against tens healthy -> this drive's collapse and healthy rates. See DRIVE-TUNING.md.
 SLOW_BAND_SECONDS = 2.0
 # How far below the pass's best a probe has to be before the band is written
 # off. An EIGHTH, which on the measured collapses is a wide margin: they ran
 # at 0.06-0.34 MB/s against bests of 9.8-25.6, between 29x and 427x down. A
 # band merely half as fast as the best is not written off - that is ordinary
 # variation across the radius, worth 1.8x on its own.
+# DRIVE-TUNED(BU40N) SLOW_BAND_RATIO: collapses 29x-427x below best, radius variation 1.8x -> this drive's CAV spread and collapse depth. See DRIVE-TUNING.md.
 SLOW_BAND_RATIO = 8.0
 
 SAVE_EVERY_SECTORS = 65536
@@ -9075,21 +10431,29 @@ BACKWARD_CHUNK_SECTORS = 16384
 # and each edge costs exactly one refusal. The ground they cover is bounded:
 # the forward walk covers at most one bulk block, and the backward walk at
 # most one berth.
+# DRIVE-TUNED(BU40N) BERTH_FIRST_SECTORS: width from disc damage; priced at 3.64 s a refused probe and the walk-back read rate -> single-sector refusal cost and read rates. See DRIVE-TUNING.md.
 BERTH_FIRST_SECTORS = 16384         # 32 MB past the left edge, then x4
+# DRIVE-TUNED(BU40N) BERTH_GROW: each x4 overshoot costs one 3.64 s refusal -> single-sector refusal cost, then the salvage_v2.py berth sweep. See DRIVE-TUNING.md.
 BERTH_GROW = 4
 # After a region, the next stretch is the likeliest place for another - Justice
 # League had two of its three regions 90 MB apart. Reading it a sector at a
 # time instead of in blocks costs 37 s over 32 MB and saves a full budget if
 # there IS more damage in there.
+# DRIVE-TUNED(BU40N) CAUTION_SECTORS: width from disc damage; priced at this drive's single-sector rate (37 s per 32 MB) -> single-sector sequential read rate. See DRIVE-TUNING.md.
 CAUTION_SECTORS = 16384             # 32 MB
 # Islands inside a bracket. Coarse first and stop if it finds nothing: a solid
 # region answers a handful of probes and is done, where a fixed fine density
 # would spend dozens of refusals on it for nothing.
+# DRIVE-TUNED(BU40N) ISLAND_COARSE_SECTORS: probe density priced at 3.64 s a refused single-sector probe -> single-sector refusal cost. See DRIVE-TUNING.md.
 ISLAND_COARSE_SECTORS = 16384       # one probe per 32 MB, at most 6
+# DRIVE-TUNED(BU40N) ISLAND_FINE_SECTORS: probe density priced at 3.64 s a refused single-sector probe -> single-sector refusal cost. See DRIVE-TUNING.md.
 ISLAND_FINE_SECTORS = 2048          # one per 4 MB, at most 64
+# DRIVE-TUNED(BU40N) ISLAND_COARSE_MAX: six refusals, ~22 s, to call a bracket solid -> single-sector refusal cost. See DRIVE-TUNING.md.
 ISLAND_COARSE_MAX = 6
+# DRIVE-TUNED(BU40N) ISLAND_FINE_MAX: 64 probes, ~4 min at 3.64 s -> single-sector refusal cost. See DRIVE-TUNING.md.
 ISLAND_FINE_MAX = 64
 # A bracket narrower than this is not worth probing: 2 MB is 0.5 s of film.
+# DRIVE-TUNED(BU40N) ISLAND_FLOOR_SECTORS: 0.5 s of film judged not worth 3.64 s probes -> single-sector refusal cost. See DRIVE-TUNING.md.
 ISLAND_FLOOR_SECTORS = 1024
 # HOW MANY UNPRODUCTIVE REFUSALS IN A ROW the fill will pay for before
 # leaving the rest of a bracket.
@@ -9112,6 +10476,7 @@ ISLAND_FLOOR_SECTORS = 1024
 #
 # A refused block is a measured 3.64 s, so six in a row is 22 s to establish
 # that - and each productive one resets it.
+# DRIVE-TUNED(BU40N) ISLAND_FILL_DRY_REFUSALS: six dry refusals is 22 s at 3.64 s each -> sub-cluster refusal cost. See DRIVE-TUNING.md.
 ISLAND_FILL_DRY_REFUSALS = 6
 # An ECC cluster. Less than this back from a walk is not a recovery.
 ISLAND_FILL_WORTH_SECTORS = 32
@@ -9358,19 +10723,127 @@ def map_set(ranges, start, count, status):
     return map_tidy(out)
 
 
+def map_condemn(ranges, start, count):
+    """The map with a refused read recorded as bad - EXCEPT sectors it holds
+    as read.
+
+    Reading is additive and condemning is not; confine_bad_to() applies the
+    same rule to cluster reads. A block that straddles ground a walk has
+    already banked refuses because of its OTHER sectors, and writing MAP_BAD
+    over the banked ones turns film the image holds into holes in the map -
+    which the repair step then copies neighbouring units over. Caught 27 Sep
+    by TheBerthWalkAsksInBlocks the moment the island fill's back-fill first
+    walked a refused block into banked ground.
+    """
+    hi = start + count
+    done = [(a, c) for a, c, st in map_tidy(ranges)
+            if st == MAP_DONE and a < hi and a + c > start]
+    out = ranges
+    for x, m in subtract_runs([(start, count)], done):
+        out = map_set(out, x, m, MAP_BAD)
+    return map_tidy(out)
+
+
+# THE MAP IS WRITTEN BESIDE ITSELF AND SWAPPED IN, never written over.
+#
+# It used to be Path.write_text straight onto the only copy, which truncates
+# the file first and then writes it - so a crash, a power cut or a full disk
+# anywhere between the two left a map that was empty or cut short. map_load
+# skips any line it cannot parse and reads everything the map does not
+# mention as ground never tried, so a cut-short map is not refused: it is
+# believed, and the next run re-reads the whole of what the lost lines
+# described. On a salvage that is hours of drive time on a disc that has
+# already dropped the medium, spent to recover sectors the image holds.
+#
+# os.replace moves the finished file over the old one in one rename, so at
+# every moment the name holds a whole map - the last one or the new one. The
+# encoder's muxes already put their output in place exactly this way (see
+# add_audio: "os.replace, not unlink-then-rename"). The temp file's name ends
+# in MAP_TMP_SUFFIX, which no reader globs for (they all ask for "*.map") and
+# which clear_salvage_workings removes with the rest of the workings, because
+# it is not one of SALVAGE_RETRY_KEEP's suffixes.
+MAP_TMP_SUFFIX = ".writing"
+# WINDOWS REFUSES TO REPLACE A FILE ANOTHER PROCESS HAS OPEN without delete
+# sharing - Python's own open() does not ask for it, and neither do most
+# indexers and virus scanners that look at a file the moment it changes. Those
+# hold it for milliseconds, so the rename is retried for about half a second.
+# No measurement of how long they hold this file exists here; the fallback is
+# what makes the guess safe to be wrong about: past the retries the map is
+# written in place, the old way, because a save made the old way beats a save
+# lost, and the run says so once.
+MAP_REPLACE_TRIES = 5
+MAP_REPLACE_WAIT_S = 0.1
+# Maps already warned about, so a file something holds open for a whole run
+# is said once rather than at every save. Later ones go to the session log.
+_MAP_IN_PLACE_SAID = set()
+
+
 def map_save(path, ranges, meta=""):
+    """Write the map. True if it is on disk, False (with a warning) if not.
+
+    Written to `<map>.writing`, flushed to the disk, and renamed over the
+    map - see MAP_TMP_SUFFIX. A failure while writing leaves the previous
+    map exactly as it was, and says so; a rename Windows will not allow is
+    retried and then done as a direct write - see MAP_REPLACE_TRIES.
+    """
     lines = [MAP_HEADER]
     if meta:
         lines.append("# " + meta)
     lines.append(f"# {MAP_DONE} read  {MAP_BAD} unreadable  {MAP_TODO} not tried")
     lines += [f"{s} {c} {st}" for s, c, st in map_tidy(ranges)]
+    text = "\n".join(lines) + "\n"
+    path = Path(path)
+    tmp = path.with_name(path.name + MAP_TMP_SUFFIX)
+
+    def _drop_tmp():
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
     try:
-        Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8",
-                             newline="\n")
-        return True
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            # THE RENAME IS ONLY AS DURABLE AS THE BYTES IT POINTS AT. NTFS
+            # journals the rename and not the file's contents, and exFAT
+            # journals neither, so without this a power cut just after the
+            # swap can leave the map's name on blocks that were never
+            # written - the failure this exists to prevent, arriving by a
+            # different door. One small file
+            # every few seconds of sweep (SAVE_EVERY_SECTORS or 30 s,
+            # whichever comes first) is a cost nobody will see.
+            os.fsync(f.fileno())
     except OSError as e:
+        _drop_tmp()
+        warn(f"could not write the mapfile: {e}. {path.name} is unchanged "
+             f"from its last save.")
+        return False
+    last = None
+    for i in range(MAP_REPLACE_TRIES):
+        try:
+            os.replace(tmp, path)
+            return True
+        except OSError as e:
+            last = e
+            if i + 1 < MAP_REPLACE_TRIES:
+                time.sleep(MAP_REPLACE_WAIT_S)
+    try:
+        path.write_text(text, encoding="utf-8", newline="\n")
+    except OSError as e:
+        _drop_tmp()
         warn(f"could not write the mapfile: {e}")
         return False
+    _drop_tmp()
+    if path not in _MAP_IN_PLACE_SAID:
+        _MAP_IN_PLACE_SAID.add(path)
+        warn(f"{path.name} was written in place, not swapped in: Windows "
+             f"refused to replace it {MAP_REPLACE_TRIES} times ({last}).")
+        riplog("map_in_place", map=str(path), tries=MAP_REPLACE_TRIES,
+               error=str(last)[:160])
+    else:
+        log(f"    {path.name} written in place again: {last}")
+    return True
 
 
 def map_gaps(ranges, total, statuses=(MAP_TODO, MAP_BAD)):
@@ -9509,6 +10982,7 @@ def declined_reasons(settings):
 
 # Seconds of film below which a hole is not worth a sector-by-sector walk.
 # Measured cost of that walk on this drive: about eleven seconds a sector.
+# DRIVE-TUNED(BU40N) REPAIR_EFFORT: film-second thresholds priced at ~11 s a dead sector -> single-sector refusal cost. See DRIVE-TUNING.md.
 REPAIR_EFFORT = {"cautious": 4.0, "balanced": 1.0, "thorough": 0.25}
 
 
@@ -9648,7 +11122,7 @@ def read_block_fast_sectors(settings):
     except (TypeError, ValueError):
         _d = 32.0
     try:
-        mb = float(sget(settings or {}, "video.read_block_fast_mb", _d) or 0)
+        mb = float(sget(settings, "video.read_block_fast_mb", _d) or 0)
     except (TypeError, ValueError):
         mb = _d
     if mb <= 0:
@@ -9670,10 +11144,12 @@ def read_block_sectors(settings):
     carrying the old default quietly reverted the whole change. Migrated on
     load; see CONVERTED_KEYS.
     """
+    # DRIVE-TUNED(BU40N) read_block_sectors: refusals cost 3.64 s under 32 sectors, ~262 s at 32 and up -> refusal cost by request size, ReadFile and SPTI. See DRIVE-TUNING.md.
     try:
-        v = int(sget(settings or {}, "video.read_block_sectors", 16) or 16)
+        v = int(sget(settings, "video.read_block_sectors", 16) or 16)
     except (TypeError, ValueError):
         v = 16
+    # DRIVE-TUNED(BU40N) spti_transfer_cap: 32 sectors a pass-through command is the Windows USB stack or the bridge, not the drive -> the largest SPTI READ(12) this bridge takes. See DRIVE-TUNING.md.
     # 65,536 sectors is 128 MB; SPTI will not transfer more than 32 sectors in
     # one command anyway, so anything above a cluster is already being split.
     return max(1, min(1 << 16, v))
@@ -9686,14 +11162,14 @@ def repair_effort(settings):
     set a
     number meant that number. The level is for everybody else.
     """
-    lvl = str(sget(settings or {}, "video.repair_effort", "balanced")
+    lvl = str(sget(settings, "video.repair_effort", "balanced")
               or "balanced").lower()
     if lvl not in REPAIR_EFFORT and lvl != "ask":
         lvl = "balanced"
     return lvl, REPAIR_EFFORT.get(lvl, REPAIR_EFFORT["balanced"])
 
 
-def ask_repair_effort(settings, holes, default_sectors):
+def ask_repair_effort(settings, holes):
     """Ask how hard to chase the holes phase 1 found. Returns min sectors.
 
     Only reached when video.repair_effort = "ask". It alerts FIRST and with
@@ -9704,6 +11180,7 @@ def ask_repair_effort(settings, holes, default_sectors):
     n = len(holes or ())
     mb = sum(c for _a, c in (holes or ())) * SectorReader.SECTOR / 1e6
     secs = mb * 1e6 / BD_FEATURE_BYTES_PER_SEC
+    # DRIVE-TUNED(BU40N) ask_repair_effort: 11 s a dead sector (1-sector median 11.8 s before 3 Sep, 3.64 s since) -> single-sector refusal cost. See DRIVE-TUNING.md.
     # ~11 s a sector, measured on this drive.
     worst = sum(c for _a, c in (holes or ())) * 11.0
     alert(settings, "needs_answer",
@@ -9726,7 +11203,7 @@ def ask_repair_effort(settings, holes, default_sectors):
     riplog("repair_effort", asked=True, chose=pick, seconds=got, holes=n,
            mb=round(mb, 1))
     info(f"  Chasing holes longer than {got}s of film.")
-    return max(1, int(got * BD_FEATURE_BYTES_PER_SEC / SectorReader.SECTOR))
+    return playback_seconds_to_sectors(got)
 
 
 def backtrack_min_sectors(settings):
@@ -9737,7 +11214,7 @@ def backtrack_min_sectors(settings):
     # a deliberate choice and wins; anything else follows repair_effort.
     _lvl, _from_level = repair_effort(settings)
     try:
-        secs = float(sget(settings or {}, "video.backtrack_min_seconds", 1.0))
+        secs = float(sget(settings, "video.backtrack_min_seconds", 1.0))
     except (TypeError, ValueError):
         secs = 1.0
     if secs == 1.0 and _lvl != "balanced":
@@ -9761,7 +11238,7 @@ def backtrack_threshold_why(settings):
     """
     lvl, lvl_secs = repair_effort(settings)
     try:
-        raw = float(sget(settings or {}, "video.backtrack_min_seconds", 1.0))
+        raw = float(sget(settings, "video.backtrack_min_seconds", 1.0))
     except (TypeError, ValueError):
         raw = 1.0
     secs = backtrack_min_sectors(settings) * SectorReader.SECTOR         / BD_FEATURE_BYTES_PER_SEC
@@ -9873,12 +11350,7 @@ UDF_TAG_AED = 258
 UDF_TAG_FE = 261
 UDF_TAG_EFE = 266
 
-# icbtag file types
-UDF_FT_DIR = 4
-UDF_FT_FILE = 5
-
 # FileCharacteristics bits in a File Identifier Descriptor
-UDF_FC_HIDDEN = 0x01
 UDF_FC_DIR = 0x02
 UDF_FC_DELETED = 0x04
 UDF_FC_PARENT = 0x08
@@ -10262,7 +11734,7 @@ class UDFVolume:
         self._cache[key] = info
         return info
 
-    def _dir_data(self, info, pref):
+    def _dir_data(self, info):
         """The bytes of a directory, wherever they are."""
         if info.get("inline") is not None:
             return info["inline"]
@@ -10279,7 +11751,7 @@ class UDFVolume:
         if icb is None:
             icb, pref = self.root_icb[0], self.root_icb[1]
         info = self._file_entry(icb, pref)
-        data = self._dir_data(info, pref)
+        data = self._dir_data(info)
         out = []
         off = 0
         while off + 38 <= len(data):
@@ -10647,39 +12119,7 @@ def parse_clpi_ep(data):
     return out
 
 
-def clip_entries_after(folder, clip, after_s, in_ticks=0, count=16):
-    """The next `count` points past `after_s` the stream can resume from.
-
-    A LIST, because the first one is often not the one that works. Measured
-    around the damage at 1:33:43 on this disc, five seconds of film taken from
-    each of twenty-five consecutive entry points:
-
-        1:33:42  no      1:33:47  no      1:33:52  YES
-        1:33:43  no      1:33:48  no      1:33:53  YES
-        1:33:44  YES     1:33:49  no      ...      YES
-        1:33:45  YES     1:33:50  YES
-        1:33:46  YES     1:33:51  YES
-
-    Playability around damage is patchy, not a clean edge - so the thing to do
-    is walk the list until one plays, which costs about two seconds a try.
-    """
-    q = Path(folder) / "BDMV" / "CLIPINF" / f"{clip}.clpi"
-    try:
-        eps = parse_clpi_ep(q.read_bytes())
-    except OSError:
-        return []
-    want = (after_s + 0.5) * MPLS_TICK + (in_ticks or 0)
-    out = []
-    for pts, _off in eps:
-        if pts <= want:
-            continue
-        out.append(max(0.0, (pts - (in_ticks or 0)) / MPLS_TICK))
-        if len(out) >= count:
-            break
-    return out
-
-
-def clip_next_entry(folder, clip, after_s, in_ticks=0, skip=0):
+def clip_next_entry(folder, clip, after_s, in_ticks=0):
     """The next point past `after_s` the stream can resume from, in seconds.
 
     The same table, asked the other way round. When a restart that the damage
@@ -10687,8 +12127,6 @@ def clip_next_entry(folder, clip, after_s, in_ticks=0, skip=0):
     zero-byte file - the next entry point is right there in the table, and
     stepping to it costs nothing. Probing forward at arbitrary intervals costs
     a linear read of the whole film up to each guess.
-
-    `skip` steps further along the table, for a second or third attempt.
     """
     q = Path(folder) / "BDMV" / "CLIPINF" / f"{clip}.clpi"
     try:
@@ -10696,14 +12134,9 @@ def clip_next_entry(folder, clip, after_s, in_ticks=0, skip=0):
     except OSError:
         return None
     want = (after_s + 0.5) * MPLS_TICK + (in_ticks or 0)
-    n = 0
     for pts, _off in eps:
-        if pts <= want:
-            continue
-        if n < skip:
-            n += 1
-            continue
-        return max(0.0, (pts - (in_ticks or 0)) / MPLS_TICK)
+        if pts > want:
+            return max(0.0, (pts - (in_ticks or 0)) / MPLS_TICK)
     return None
 
 
@@ -11156,9 +12589,19 @@ def feature_plan(vol, min_seconds=1200.0, want_playlist=None):
     # Everything the film needs to be playable, not only its video. These are
     # kilobytes next to the streams and leaving them out produces an image
     # nothing can open.
+    #
+    # AND EVERYTHING THAT CHECKS IT. ContentHash00N.tbl is the disc's own
+    # hash of every 96 sectors of every clip, and the certificate beside it
+    # holds the counts it cannot be read without - see content_hash_plan.
+    # Layer 1's pair sits ON layer 1 (section 2.1 of the BD Pre-recorded
+    # Book), so the 512 MB head the imager reads for structure never covers
+    # it. Under 2 MB for a whole disc's table.
     for extra in ("BDMV/index.bdmv", "BDMV/MovieObject.bdmv",
                   f"BDMV/PLAYLIST/{name}", "AACS/Unit_Key_RO.inf",
                   "AACS/Content000.cer", "AACS/MKB_RO.inf",
+                  "AACS/ContentHash000.tbl", "AACS/Content001.cer",
+                  "AACS/ContentHash001.tbl", "AACS/Content002.cer",
+                  "AACS/ContentHash002.tbl",
                   "CERTIFICATE/id.bdmv"):
         e = vol.find(extra)
         if not e:
@@ -11228,19 +12671,6 @@ def subtract_runs(a, b):
     return merge_runs(out)
 
 
-def invert_runs(runs, total):
-    """The (start, count) runs NOT covered by `runs`."""
-    out, at = [], 0
-    for a, c in merge_runs(runs):
-        if a > at:
-            out.append((at, a - at))
-        at = max(at, a + c)
-    if at < total:
-        out.append((at, total - at))
-    return out
-
-
-
 class SectorReader:
     """Raw sector reads straight off an optical device, unbuffered.
 
@@ -11248,6 +12678,10 @@ class SectorReader:
     second pass over a marginal region can be served from the OS cache and look
     like a recovery, which would poison the mapfile with sectors we never
     actually got.
+
+    Parts of this class were tuned on one drive, an LG BU40N in a USB
+    enclosure - alive()'s patience first. Grep DRIVE-TUNED( and see
+    DRIVE-TUNING.md before trusting them on another.
     """
     SECTOR = 2048
 
@@ -11324,17 +12758,11 @@ class SectorReader:
         exhausted its internal retry budget on a sector sometimes gets it on
         the next approach, and hammering it immediately tends not to help. It
         is short, because each attempt already costs minutes on a bad sector.
-
-        Returns the attempt count in `self.last_tries` so a caller can record
-        it - "read on the third try" is a different disc from "read first time"
-        and a map that only stores good/bad cannot tell them apart.
         """
         want = self.SECTOR * count
         self._grow(count)
-        self.last_tries = 0
         err = None
         for attempt in range(max(1, int(tries))):
-            self.last_tries = attempt + 1
             if attempt:
                 # ASKED BETWEEN TRIES, not just between reads. In the backtrack
                 # and
@@ -11420,6 +12848,7 @@ class SectorReader:
             last = path
         raise OSError(f"cannot reopen the drive; last path tried was {last}")
 
+    # DRIVE-TUNED(BU40N) SectorReader.alive: this drive refuses data handles mid-recovery while still present; 6 x 2 s outwaited it -> time from a refused read to a data handle opening. See DRIVE-TUNING.md.
     def alive(self, tries=6, delay=2.0):
         """Can this drive still serve data at all?
 
@@ -11510,6 +12939,30 @@ class SectorReader:
         return wait_for_drive(self.letter, minutes, poll=poll, label=label,
                               settings=settings)
 
+    def identity(self):
+        """"VENDOR PRODUCT REVISION" for this drive, or "" - the name a dead
+        range is recorded against. See drive_identity."""
+        return drive_identity(self.letter) if self.letter else ""
+
+    def reenable_libredrive(self, settings=None):
+        """Let MakeMKV open this drive's disc, which uploads LibreDrive again.
+
+        OUR HANDLE IS CLOSED ACROSS IT, so MakeMKV finds the drive the way it
+        does at the start of a session with nothing of ours holding it, and
+        it is reopened afterwards by the same lookup a replug uses. Returns
+        libredrive_reenable's dict; raises OSError if the drive will not
+        reopen, which the caller has to treat as losing it.
+        """
+        try:
+            self.k.CloseHandle(self.h)
+        except Exception:                                        # noqa: BLE001
+            pass
+        self.h = -1
+        try:
+            return libredrive_reenable(self.letter, settings)
+        finally:
+            self.reopen()
+
 
 # After this many consecutive dead sectors the sector-by-sector walk stops
 # walking. Three is enough to tell a lone bad sector from a dead region, and
@@ -11556,6 +13009,7 @@ class SectorReader:
 # Measured across every riplog: failed reads are sharply bimodal, 11.8 s for a
 # single sector and 260 s for a block, with nothing between 14 s and 170 s. So
 # 200 s cleanly separates "the firmware gave up" from anything else.
+# DRIVE-TUNED(BU40N) HARD_FAIL_SECONDS: full budget 260-264 s, nothing seen between 14 s and 170 s (106 failures) -> full-budget refusal duration. See DRIVE-TUNING.md.
 HARD_FAIL_SECONDS = 200.0
 # How many of those in one band before stepping past it, regardless of the
 # clock. ONE.
@@ -11575,6 +13029,7 @@ HARD_FAIL_SECONDS = 200.0
 # 72 minutes in, 15 refused reads, and thirteen of them the full 260 s - 90%
 # of the run's clock spent waiting on a drive that had already answered. Five
 # bands, each paying twice.
+# DRIVE-TUNED(BU40N) HARD_FAIL_MAX: after one full-budget failure the next block also failed in 36 of 50 bands (72%) -> the same ratio from this drive's riplogs. See DRIVE-TUNING.md.
 HARD_FAIL_MAX = 1
 # ONE PROBE PER THIS MUCH FILM. 8 s, the owner's number, agreed 1 Sep after
 # they rejected a floor of three probes on any region over a second: "why
@@ -11589,7 +13044,9 @@ HARD_FAIL_MAX = 1
 # probes; 1-per-8s reaches 111 s for 11; a floor of three reaches 128 s for 48
 # probes and ten and a half minutes. The first refinement past 1-per-8s is a
 # 1:9 trade and the ones after that are worse.
+# DRIVE-TUNED(BU40N) BISECT_MIN_SECONDS: one probe per 8 s of film, priced at ~12 s a refused single-sector probe (median 11.8 s) -> single-sector refusal cost. See DRIVE-TUNING.md.
 BISECT_MIN_SECONDS = 8.0
+# DRIVE-TUNED(BU40N) PROBE_CAP_PER_RUN: 64 probes, ~13 min at ~12 s each -> single-sector refusal cost. See DRIVE-TUNING.md.
 PROBE_CAP_PER_RUN = 64
 
 # GALLOP_AFTER and GALLOP_MAX_PROBES were here, with gallop_past. The gallop
@@ -11651,6 +13108,7 @@ def another_pass_could_help(best, unit_sectors, start, dead,
                for _a, c in unheld_runs(best, unit_sectors, start, dead))
 
 
+# DRIVE-TUNED(BU40N) reread_plan: identical passes saturated at 80.6%, varied shapes still gained (Justice League) -> per-shape new units on bands this drive replayed. See DRIVE-TUNING.md.
 def reread_plan(passes, chunk, direction="alternate"):
     """(sectors per request, read the band backwards) for each pass.
 
@@ -11717,10 +13175,12 @@ def reread_plan(passes, chunk, direction="alternate"):
     return out
 
 
+# DRIVE-TUNED(BU40N) verified_reread.far_seek: 64 sectors at LBA 1<<19 let short reads complete; the flush itself is unverified -> read latency after the seek, cache size. See DRIVE-TUNING.md.
 def verified_reread(reader, image_path, lo, count, unit_base, ranges=None,
                     passes=3, chunk=16, far_lba=1 << 19, quiet=False,
                     watch=None, cur=None, on_read=None, budget_s=0.0,
-                    direction="alternate", rest_s=0.0):
+                    direction="alternate", rest_s=0.0, hash_units=(),
+                    hash_fn=None):
     """Re-read a band the drive fabricated, keeping only units that verify.
 
     THIS IS THE ANSWER TO THE DRIVE LYING, and it needs no keys, no decryption
@@ -11784,8 +13244,17 @@ def verified_reread(reader, image_path, lo, count, unit_base, ranges=None,
     single variable while holding the others fixed - see reread_plan and
     SectorReader.rest for why each already works on its own.
 
-    Returns a dict: units, good, confirmed, single, conflicted, new_by_pass,
-    shapes (what each pass asked for), sectors.
+    `hash_units` is [(lba, expected)] - hash units of the disc's content hash
+    table lying whole inside this band - and `hash_fn` turns 196,608 bytes
+    into the 8 the table stores (cht_hasher). Where they are given, a hash
+    match is PROOF, which the sync byte and the vote are not: a replayed unit
+    carries a real 0x47, and two passes can agree on the same replay. So a
+    hash unit the image already holds correctly is never asked for again,
+    and one that comes back hashing correctly from any single pass is kept
+    whole from that pass, whatever the votes say.
+
+    Returns a dict: units, good, confirmed, single, conflicted, proven (hash
+    units), new_by_pass, shapes (what each pass asked for), sectors.
     """
     import hashlib
     unit_sectors = AACS_UNIT // 2048
@@ -11800,6 +13269,48 @@ def verified_reread(reader, image_path, lo, count, unit_base, ranges=None,
     # digest -> [times seen, the bytes]. At most a few distinct versions per
     # unit are worth remembering; past that the unit is noise anyway.
     votes = [None] * nu
+    # THE DISC'S OWN PROOF, where its content hash table covers the band.
+    # `proven[i]` is unit i's bytes once the hash unit holding it has hashed
+    # correctly; `_hus` is (first unit index, expected) for each hash unit
+    # that sits whole on this band's unit grid. A hash unit is 32 aligned
+    # units counted from the clip's start, so one inside the band starts on
+    # a unit boundary - the modulo test is a guard, not an expectation.
+    proven = [None] * nu
+    _per_hu = CHT_UNIT_SECTORS // unit_sectors
+    _hus = []
+    for _l, _want in (hash_units or ()) if hash_fn else ():
+        if (_l - start) % unit_sectors:
+            continue
+        _i0 = (_l - start) // unit_sectors
+        if 0 <= _i0 and _i0 + _per_hu <= nu:
+            _hus.append((_i0, _want))
+    _proven_hus = set()
+
+    def _prove(i0, want, blob):
+        """Keep a whole hash unit if these bytes are the disc's."""
+        if len(blob) != CHT_UNIT_BYTES or hash_fn(blob) != want:
+            return False
+        for j in range(_per_hu):
+            proven[i0 + j] = blob[j * AACS_UNIT:(j + 1) * AACS_UNIT]
+        _proven_hus.add(i0)
+        return True
+
+    # ALREADY RIGHT IN THE IMAGE: proven before a single read, and never
+    # asked for. Re-reading banked ground is the fault this project has had
+    # four times over (see the rule above the imager's bank), and a band
+    # re-read used to be able to turn ground that was correct into zeros when
+    # no pass happened to verify it.
+    if _hus:
+        try:
+            with open(image_path, "rb") as _fh:
+                for _i0, _want in _hus:
+                    _fh.seek((start + _i0 * unit_sectors) * 2048)
+                    if _prove(_i0, _want, _fh.read(CHT_UNIT_BYTES)):
+                        for _j in range(_per_hu):
+                            best[_i0 + _j] = proven[_i0 + _j]
+        except OSError:
+            pass
+    _already = len(_proven_hus)
     # Assigned before the banner below, which reads it.
     plan = reread_plan(passes, chunk, direction=direction)
     _skip = 0
@@ -11811,6 +13322,7 @@ def verified_reread(reader, image_path, lo, count, unit_base, ranges=None,
         info(f"  {_skip * SectorReader.SECTOR / 1e6:.1f} MB of this band is "
              f"already recorded unreadable and is not asked for again: the "
              f"drive refused those sectors out loud, so there is no claim "
+             # DRIVE-TUNED(BU40N) cost_figures_shown: 3.64 s a sub-cluster refusal (n=271) -> sub-cluster refusal cost. See DRIVE-TUNING.md.
              f"about them to check. At the measured refusal cost that is "
              f"{_skip / max(1, chunk) * max(1, int(passes)) * 3.64 / 60:.0f} "
              f"minutes not spent.")
@@ -11824,6 +13336,10 @@ def verified_reread(reader, image_path, lo, count, unit_base, ranges=None,
              f"reading in all - which is what the bar counts. Keeping only "
              f"units whose sync byte survives; each pass asks differently "
              f"({shapes}: sectors per request, > forward and < backward).")
+    if _hus and not quiet:
+        info(f"  {len(_hus):,} hash unit(s) of this band are in the disc's "
+             f"content hash table; {_already:,} already match in the image "
+             f"and are not asked for again.")
     barren = 0
     # THE CLOCK. 0 means none, which is what salvage_effort = exhaustive asks
     # for. Pass 1 is never cut short - it is the pass that pays, measured at
@@ -11840,8 +13356,11 @@ def verified_reread(reader, image_path, lo, count, unit_base, ranges=None,
         # saved on Crazy Rich Asians. Checked before the clock because it is
         # the better answer: the clock stops a pass that is too expensive,
         # this one stops a pass that is pointless.
+        # NOT WHILE A HASH UNIT IS UNPROVEN: every unit in it can carry its
+        # sync byte and at least one of them is still not the disc's.
         if p > 1 and not another_pass_could_help(best, unit_sectors, start,
-                                                 _known_dead):
+                                                 _known_dead) \
+                and len(_proven_hus) == len(_hus):
             _runs = unheld_runs(best, unit_sectors, start, _known_dead)
             _cap = BRIDGE_MAX_RUN // AACS_UNIT
             if not quiet:
@@ -11891,6 +13410,7 @@ def verified_reread(reader, image_path, lo, count, unit_base, ranges=None,
             # replayed at us. Measured: it also lets a read complete that
             # otherwise returns short - 1,920 and 2,688 sectors of 8,192 before
             # a flush, 8,192 after.
+            # DRIVE-TUNED(BU40N) verified_reread.far_seek: a 128 KiB far read against a ~3-4 MB cache; completes short reads, flush unverified -> read latency after the seek, cache size. See DRIVE-TUNING.md.
             try:
                 reader.read_at(far_lba, 64, tries=1)
             except OSError:
@@ -11935,6 +13455,15 @@ def verified_reread(reader, image_path, lo, count, unit_base, ranges=None,
                 if _x0 <= lba and end_ <= _x1:
                     return True
             return False
+
+        def _known_good(lba, n):
+            """Is every unit this piece touches already proven by its hash?"""
+            if not _proven_hus:
+                return False
+            i_a = (lba - start) // unit_sectors
+            i_b = (lba + n - 1 - start) // unit_sectors
+            return all(proven[i] is not None
+                       for i in range(max(0, i_a), min(nu, i_b + 1)))
         # WHERE TO LOOK, for the whole of this pass. Re-opened per pass rather
         # than once for the phase, because a backward pass walks the band the
         # other way and the strip should show that rather than a sliver
@@ -11948,10 +13477,11 @@ def verified_reread(reader, image_path, lo, count, unit_base, ranges=None,
         for lba, n in (reversed(pieces) if backward else pieces):
             if cancel_requested():
                 break
-            if _known_dead(lba, n):
+            if _known_dead(lba, n) or _known_good(lba, n):
                 # Zeros, so the reassembly below stays sector-aligned - the
                 # units in here have no sync byte to survive and stay BAD,
-                # which is what they already were.
+                # which is what they already were. Or they are proven by
+                # their hash, and their bytes come from `proven` instead.
                 got_by_lba[lba] = b"\x00" * (n * 2048)
                 _in_pass += n
                 if on_read is not None:
@@ -11988,6 +13518,14 @@ def verified_reread(reader, image_path, lo, count, unit_base, ranges=None,
             # against the wrong bytes - the same off-by-a-sector that once
             # reported 1,183,912 perfect units as broken.
             data += block[:n * 2048].ljust(n * 2048, b"\x00")
+        # A HASH UNIT THIS PASS GOT RIGHT, whole, from this pass alone. No
+        # second read is needed to trust it and no vote can overrule it.
+        _was_proven = len(_proven_hus)
+        for _i0, _want in _hus:
+            if _i0 not in _proven_hus:
+                _prove(_i0, _want, bytes(
+                    data[_i0 * AACS_UNIT:(_i0 + _per_hu) * AACS_UNIT]))
+        _newly_proven = len(_proven_hus) - _was_proven
         got = new = 0
         # THE BAR IS DRIVEN BY THE UNITS, not by the reads. A read that
         # succeeded may still be a replayed buffer, which is the entire reason
@@ -11997,6 +13535,12 @@ def verified_reread(reader, image_path, lo, count, unit_base, ranges=None,
         for i in range(nu):
             _ua = start + i * unit_sectors
             _ub = _ua + unit_sectors
+            if proven[i] is not None:
+                if best[i] is None:
+                    new += 1
+                best[i] = proven[i]
+                _held_now.append((_ua, _ub))
+                continue
             u = bytes(data[i * AACS_UNIT:(i + 1) * AACS_UNIT])
             if len(u) != AACS_UNIT or u[UNIT_SYNC_OFF] != 0x47:
                 # Only if something was actually asked for here - a unit
@@ -12027,13 +13571,19 @@ def verified_reread(reader, image_path, lo, count, unit_base, ranges=None,
         # across many discs, the schedule can go back to being three of the
         # same and this comment can be deleted.
         riplog("reread_pass", n=p, sectors=size, backward=backward,
-               valid=got, new=new, held=held, units=nu)
+               valid=got, new=new, held=held, units=nu,
+               proven=len(_proven_hus))
         if not quiet:
             info(f"  pass {p} ({size} sector(s), "
                  f"{'backward' if backward else 'forward'}): {got:,} valid, "
                  f"{new:,} new, {held:,}/{nu:,} held "
-                 f"({100.0 * held / nu:.1f}%)")
-        if held == nu:
+                 f"({100.0 * held / nu:.1f}%)"
+                 + (f", {len(_proven_hus):,}/{len(_hus):,} hash units "
+                    f"proven" if _hus else ""))
+        # EVERY UNIT HELD IS NOT ENOUGH where the disc's hashes cover the
+        # band: a hash unit that has not matched still holds at least one
+        # unit that is not the disc's, sync byte or no.
+        if held == nu and len(_proven_hus) == len(_hus):
             if not quiet:
                 ok("  every unit recovered - stopping early")
             break
@@ -12042,9 +13592,10 @@ def verified_reread(reader, image_path, lo, count, unit_base, ranges=None,
         # right when every pass was identical - there was nothing else to try.
         # It is wrong now: pass 2 reads backwards and pass 3 halves the
         # request, so quitting on a barren pass 2 would retire the schedule
-        # before either new shape was ever attempted.
+        # before either new shape was ever attempted. A hash unit proven
+        # counts as a gain even when its units were already held.
         _cost.append(time.time() - _t0_pass)
-        barren = 0 if new else barren + 1
+        barren = 0 if (new or _newly_proven) else barren + 1
         if barren >= 2:
             if not quiet:
                 info("  two passes running, asked two different ways, and "
@@ -12061,8 +13612,12 @@ def verified_reread(reader, image_path, lo, count, unit_base, ranges=None,
     # get; one seen once is a single read and says so; one seen two different
     # ways with no majority is a coin toss, and a coin toss belongs in the
     # hole pile rather than in the film.
+    # A unit its hash proved is not a vote at all.
     confirmed = single = conflicted = 0
     for i, v in enumerate(votes):
+        if proven[i] is not None:
+            best[i] = proven[i]
+            continue
         if not v:
             best[i] = None
             continue
@@ -12081,11 +13636,13 @@ def verified_reread(reader, image_path, lo, count, unit_base, ranges=None,
     riplog("verified_reread", sector=start, units=nu, good=held,
            confirmed=confirmed, single=single, conflicted=conflicted,
            new_by_pass=out["new_by_pass"], passes=len(out["new_by_pass"]),
-           gb=round(start * 2048 / 1e9, 3))
+           gb=round(start * 2048 / 1e9, 3), hash_units=len(_hus),
+           proven=len(_proven_hus), proven_before=_already)
     out["good"] = held
     out["confirmed"] = confirmed
     out["single"] = single
     out["conflicted"] = conflicted
+    out["proven"] = len(_proven_hus)
     # Write it. Verified units as they came off the disc, everything else as
     # zeros - which is the whole point: an honest hole beats a silent lie.
     try:
@@ -12116,7 +13673,14 @@ def verified_reread(reader, image_path, lo, count, unit_base, ranges=None,
             ok(f"  {held:,} of {nu:,} units verified good ({pct:.2f}%), "
                f"{nu - held:,} written as zeros so a scan can find them "
                f"honestly.")
-            info(f"  Of those, {confirmed:,} came back identical on two "
+            _rest = "Of those"
+            if _proven_hus:
+                info(f"  {len(_proven_hus) * _per_hu:,} of them are "
+                     f"{len(_proven_hus):,} hash unit(s) that match the "
+                     f"disc's content hash table, {_already:,} of those "
+                     f"before any re-read.")
+                _rest = "Of the rest"
+            info(f"  {_rest}, {confirmed:,} came back identical on two "
                  f"passes and {single:,} rest on a single read. "
                  f"{conflicted:,} came back two different ways with no "
                  f"majority and were dropped - at least one of those reads "
@@ -12173,6 +13737,177 @@ def forget_read_inside(ranges, only=()):
     return out, back
 
 
+# THE CONTROL READ: PROOF THAT A DRIVE WHICH CAME BACK STILL HANDS BACK THE
+# DISC'S BYTES.
+#
+# A DRIVE CAN COME BACK WRONG AND SAY NOTHING. This drive (HL-DT-ST BU40N,
+# MediaTek MT1959) reads through LibreDrive, which MakeMKV uploads into the
+# drive's RAM each session - so a power cycle removes it, and a replug of this
+# bus-powered drive IS a power cycle. On a disc whose AACS bus-encryption flag
+# is set, the drive without LibreDrive re-encrypts bytes 16-2047 of every
+# sector on the way out and reports success: each sector's 16-byte clear
+# header comes back right and everything after it is ciphertext. MEASURED on
+# How To Train Your Dragon 2, 29 Aug: the drive re-enumerated a minute before
+# imaging, and the whole feature came out with correct clear headers and the
+# wrong payload (see image_matches_disc) while every structural check passed.
+#
+# After a loss the imager used to wait, reopen, cap the speed and read on,
+# banking whatever came back. Now it first reads a short run the image
+# ALREADY holds and compares bytes; a mismatch runs MakeMKV to put LibreDrive
+# back, and a mismatch after that stops the run rather than bank ciphertext.
+# The same read opens a resumed run, because resuming after a power cycle
+# that MakeMKV has not followed is the same situation with a longer gap.
+#
+# THE ONE DELIBERATE RE-READ OF BANKED GROUND. The rule in bank() - never ask
+# for ground the map calls read - is about drive time spent by the phases:
+# four re-read bugs each cost minutes to hours for nothing. This is one ECC
+# cluster, once per loss and once per resume, and it is the only thing that
+# tells a drive serving the disc from a drive serving ciphertext. It goes
+# through reader.read_at directly and never through bank(), so the rule and
+# its counters are untouched.
+#
+# ONE ECC CLUSTER: 32 sectors on a BD, 16 on a DVD (ecc_cluster). The drive
+# corrects in clusters, so asking for less costs the same drive time, and
+# three sectors is the least that shows the bus-encryption pattern at bytes
+# 0, 2048 and 4096.
+# DRIVE-TUNED(BU40N) CONTROL_READ_SECTORS: LibreDrive lives in this drive's RAM and a replug of the bus-powered enclosure is a power cycle (HTTYD2's whole-feature wrong payload) -> whether the drive's bytes change across a replug. See DRIVE-TUNING.md.
+CONTROL_READ_SECTORS = 32
+# HOW FAR FROM KNOWN TROUBLE THE CONTROL SITE HAS TO BE, in sectors (16 MB).
+# The banked copy is the reference, so it has to be ground the drive read
+# honestly - and the drive was measured replaying its buffer with no error
+# in the bands it had trouble with (86.7% of one band, every sector "+").
+# Phase 4 pads every such band by exactly this much before measuring it for
+# replayed data; the same pad keeps the reference out of any ground phase 4
+# would treat as suspect. Dead ranges get MINE_BERTH_SECTORS instead,
+# because touching one costs the drive.
+CONTROL_CLEARANCE_SECTORS = 1 << 13
+# A REFUSED CONTROL READ IS NOT A MISMATCH - nothing was compared. The drive
+# has just come back and may still be settling: SectorReader.WHY records win32
+# 23 on an open moments after an interrupted read, with TEST UNIT READY
+# answering a few seconds later. So it is asked up to three times, with
+# SectorReader.rest's idle between (5 s is the pause measured to bring a
+# collapsed drive back - see RATE_PAUSE_S), and three refusals mean the run
+# reads on unverified and says so.
+# DRIVE-TUNED(BU40N) CONTROL_REFUSED_REST_S: 3 tries and RATE_PAUSE_S's 5 s rest, from how this drive settles after it comes back -> how long it takes to answer after a return. See DRIVE-TUNING.md.
+CONTROL_REFUSED_TRIES = 3
+CONTROL_REFUSED_REST_S = 5.0
+# MAKEMKV'S `info` IS WHAT PUTS LIBREDRIVE BACK - MakeMKV's developer: running
+# `makemkvcon info` on the disc re-enables LibreDrive. The minimum title
+# length is a day so that no title passes the filter and MakeMKV spends no
+# time describing titles; opening the disc is the part that matters. The
+# timeout bounds a call that has never been timed here: mm_scan warns that a
+# full scan "can take a minute", and three minutes leaves room for a slow
+# AACS handshake on a drive that has only just come back.
+LIBREDRIVE_WAKE_MINLENGTH_S = 86400
+LIBREDRIVE_WAKE_TIMEOUT_S = 180
+
+
+def control_read_site(ranges, units, avoid=(), unit=CONTROL_READ_SECTORS):
+    """(sector, count) for the control read, or None if nothing qualifies.
+
+    The middle of the longest stretch that is inside the film's own stream
+    extents (`units`, as image_disc gets them - (lba, sectors, ...) each),
+    that the map calls read, and that is clear of every run in `avoid`
+    ((start, count) each, padded by the caller). Inside the film because AACS
+    bus encryption covers the protected streams and not the filesystem around
+    them, so a control read of the structure would match on a drive that has
+    lost LibreDrive. The middle of the longest stretch is the point furthest
+    from every edge of read ground, where the banked copy is likeliest to be
+    the disc's.
+
+    Aligned to `unit` - one ECC cluster - where the stretch allows it.
+    """
+    film = merge_runs([(int(u[0]), int(u[1])) for u in (units or ())
+                       if len(u) >= 2 and int(u[1]) > 0])
+    done = [(a, c) for a, c, st in (ranges or ()) if st == MAP_DONE]
+    clean = subtract_runs(intersect_runs(film, done), list(avoid or ()))
+    unit = max(1, int(unit))
+    best = max(clean, key=lambda r: (r[1], -r[0]), default=None)
+    if best is None or best[1] < unit:
+        return None
+    a, c = best
+    mid = a + c // 2
+    at = max(a, mid - mid % unit)
+    if at + unit > a + c:
+        at = a + (-a % unit)
+        if at + unit > a + c:
+            at = a
+    return (at, unit)
+
+
+def control_compare(held, fresh, sector=2048):
+    """How the image's bytes and a fresh read of the same sectors differ.
+
+    {"same", "differ", "first_diff", "head_0", "head_2048", "head_4096",
+    "heads_all", "bus_pattern", "held_zero"}. `differ` counts bytes and
+    `first_diff` is -1 when there is none. `head_N` is whether the 16 bytes
+    at N agree (None when the read is too short to have them); `heads_all`
+    asks the same of every sector in the read.
+
+    `bus_pattern` is AACS bus encryption's signature: it leaves bytes 0-15
+    of every 2048-byte sector clear and changes the rest, so every sector's
+    first 16 bytes agree while the payload does not. How To Train Your
+    Dragon 2's wrong image differed "always from byte 16" in every unit
+    sampled - see image_matches_disc. `held_zero` is an image holding zeros
+    where the map says read.
+    """
+    held, fresh = bytes(held or b""), bytes(fresh or b"")
+    n = min(len(held), len(fresh))
+    differ = (sum(1 for x, y in zip(held, fresh) if x != y)
+              + abs(len(held) - len(fresh)))
+    first = next((i for i in range(n) if held[i] != fresh[i]),
+                 n if len(held) != len(fresh) else -1)
+    out = {"same": differ == 0, "differ": differ, "first_diff": first}
+    for off in (0, sector, 2 * sector):
+        out[f"head_{off}"] = (held[off:off + 16] == fresh[off:off + 16]
+                              if off + 16 <= n else None)
+    out["heads_all"] = all(held[o:o + 16] == fresh[o:o + 16]
+                           for o in range(0, n, sector))
+    out["bus_pattern"] = bool(differ and len(held) == len(fresh)
+                              and out["heads_all"])
+    out["held_zero"] = bool(held) and not any(held)
+    return out
+
+
+def libredrive_reenable(letter, settings=None,
+                        timeout=LIBREDRIVE_WAKE_TIMEOUT_S):
+    """Open the disc in `letter` with MakeMKV, which uploads LibreDrive again.
+
+    Returns {"ran": True, "rc", "index", "seconds", "said_libredrive"} when
+    MakeMKV ran, or {"ran": False, "reason"} when it could not. Never raises.
+    See LIBREDRIVE_WAKE_MINLENGTH_S for why `info` and why the huge minimum.
+    `said_libredrive` is whether MakeMKV's output announced LibreDrive mode -
+    a fact about this run of MakeMKV, not proof that the drive now serves
+    plaintext; the control read after it is the proof.
+    """
+    mk = find_tool("makemkvcon", settings)
+    if not mk:
+        return {"ran": False, "reason": "makemkvcon was not found"}
+    letter = str(letter or "").rstrip(":").upper()
+    if not letter:
+        return {"ran": False, "reason": "the drive has no letter"}
+    try:
+        idx = mm_drive_index(mk, letter, timeout=timeout)
+    except Exception as e:                                       # noqa: BLE001
+        return {"ran": False, "reason": f"MakeMKV's drive list failed: {e}"}
+    if idx is None:
+        return {"ran": False, "reason": f"MakeMKV lists no drive at {letter}:"}
+    t0 = time.time()
+    try:
+        rc, out = mm_run([mk, "-r", "--cache=1",
+                          f"--minlength={LIBREDRIVE_WAKE_MINLENGTH_S}",
+                          "info", mm_source(idx)],
+                         mode="capture", ignore_rc=True, readonly=True,
+                         timeout=timeout)
+    except Exception as e:                                       # noqa: BLE001
+        return {"ran": False, "reason": f"makemkvcon failed to run: {e}"}
+    return {"ran": True, "rc": rc, "index": idx,
+            "seconds": round(time.time() - t0, 1),
+            "said_libredrive": "Using LibreDrive" in (out or "")}
+
+
+# DRIVE-TUNED(BU40N) read_block_sectors: refusals cost 3.64 s under 32 sectors, ~262 s at 32 and up -> refusal cost by request size, ReadFile and SPTI. See DRIVE-TUNING.md.
+# DRIVE-TUNED(BU40N) slow_x: SET SPEED refused in error recovery, a 2x cap ignored when accepted (Justice League 18.75 MB/s) -> is a mid-trouble cap obeyed. See DRIVE-TUNING.md.
 def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # noqa: C901
                big_block=16, passes=2, meta="", minutes=0, tries=3,
                fail_seconds=900, skip_sectors=262144, skip=(),
@@ -12217,11 +13952,21 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
     is what "rest before a retry pass" measured (see
     measurements/retry_strategy_sweep.py) rather than a rest before every
     single read.
+
+    Much of what follows - block size, edge walks, clocks, the rate ladder,
+    the speed re-assert, the wedge handling - was tuned on one drive, an LG
+    BU40N in a USB enclosure. Grep DRIVE-TUNED( and see DRIVE-TUNING.md
+    before trusting it on another.
     """
     # FIRST, because three separate places read dead ranges and one of
     # them runs before the sweep even starts. Blank when the label is
     # unknown, and then only the sidecar is consulted, as before.
     _dkey = disc_key(label, total_sectors)
+    # AND WHICH DRIVE, because a range that wedged one drive is not known to
+    # wedge another - see _dead_records_of. "" when the reader cannot say,
+    # and then every dead range is fatal, exactly as before drives were
+    # named.
+    _drive = reader_identity(reader)
     # Where the film starts. Read by the feature-only block, by the sweep's
     # ordering and by hole reporting - all of which run before the try below,
     # which is where this used to live. Same UnboundLocalError as _dkey had.
@@ -12264,12 +14009,9 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
     # picture_axis.
     asked_runs = []
     if forget_dead:
-        # Before load_dead_ranges is consulted below, so this run sees none.
-        old = load_dead_ranges(image_path, _dkey)
-        try:
-            dead_ranges_path(image_path).unlink()
-        except OSError:
-            pass
+        # Before load_dead_ranges is consulted below, so this run sees none -
+        # from the sidecar AND the store, and whichever drive recorded them.
+        old = forget_dead_ranges(image_path, _dkey)
         if old:
             mb = sum(b - a for a, b in old) * SectorReader.SECTOR / 1e6
             warn(f"--forget-dead: {len(old)} range(s), {mb:.1f} MB, are no "
@@ -12282,8 +14024,12 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
            passes=passes, tries=tries, skip_sectors=skip_sectors,
            slow_x=slow_x, kind=kind, only_runs=len(only or ()),
            only_sectors=sum(c for _a, c in (only or ())),
-           verify=bool(verify), image=str(image_path))
+           verify=bool(verify), image=str(image_path), drive_id=_drive)
     ranges = map_load(map_path)
+    # A RESUME, for the control read that opens one - see _control_read.
+    # Taken off the map as it was left, before --reread-film or anything
+    # else below changes what it calls read.
+    _resumed = any(st == MAP_DONE for _a, _c, st in ranges)
     if retry_skipped:
         # MAP_SKIP is a dead end otherwise: phase 1 asks for untried ranges and
         # phases 2 and 3 ask for bad ones, so nothing ever asks for "x" again.
@@ -12312,7 +14058,12 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
         # ITS OWN NAME. This was also called `want`, which is the name the
         # feature-only block uses for the ground the run asked for - two
         # unrelated meanings for one name in a 3,700-line scope.
-        undec = load_undec_sectors(image_path)
+        # AND THE UNITS WHOSE HASH FAILS, from the content hash check's own
+        # sidecar - the same request for the same reason, kept in a file of
+        # its own for the reason say_content_hash gives.
+        _cht_back = load_cht_sectors(image_path)
+        undec = merge_runs(list(load_undec_sectors(image_path))
+                           + list(_cht_back))
         if undec:
             back = 0
             new = []
@@ -12336,15 +14087,19 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                 ranges = map_tidy(new)
                 warn(f"--reread-undecryptable: {back * SectorReader.SECTOR / 1e6:.1f} "
                      f"MB in {len(undec)} run(s) is going to be read again - "
-                     f"the units that would not decrypt.")
+                     f"the units that would not decrypt"
+                     + (f", and {runs_sectors(_cht_back) * SectorReader.SECTOR / 1e6:.1f}"
+                        f" MB whose bytes fail the disc's content hash table"
+                        if _cht_back else "") + ".")
                 info("They came back from the drive looking right and are "
                      "not: the map called them read because byte 4 of each "
                      "one carried a real sync byte. Nothing else on the "
                      "disc is being re-asked.")
         else:
-            info(f"--reread-undecryptable: no {UNDEC_SIDECAR} beside the "
-                 f"image, so there is nothing recorded to re-ask for. A "
-                 f"salvage writes one when its decrypt scan finds any.")
+            info(f"--reread-undecryptable: no {UNDEC_SIDECAR} or "
+                 f"{CHT_SIDECAR} beside the image, so there is nothing "
+                 f"recorded to re-ask for. A salvage writes them when its "
+                 f"decrypt scan or content hash check finds any.")
 
     if reread_film:
         # FOR AN IMAGE WHOSE FILM DOES NOT DECRYPT. See image_decrypts: the
@@ -12390,10 +14145,33 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
     # COST THE DRIVE. On this disc, sector 13218048 dropped the medium every
     # single time it was touched, six times, each needing a human to replug the
     # enclosure. Nothing gains by touching it a seventh.
-    known_dead = load_dead_ranges(image_path, _dkey)
+    # DRIVE-TUNED(BU40N) DEAD_STORE: every recorded dead range is a BU40N wedge; new ones carry the drive, legacy unattributed ones are treated as this drive's -> on another drive those legacy records still skip until --forget-dead. See DRIVE-TUNING.md.
+    known_dead = load_dead_ranges(image_path, _dkey, _drive)
     if known_dead:
         info(f"Skipping {len(known_dead)} range(s) recorded as fatal to read "
              f"by an earlier run - see {dead_ranges_path(image_path).name}.")
+    # ...AND THE ONES ANOTHER DRIVE DIED ON, which this drive has never been
+    # asked. Not skipped and given no berth, because nothing says they cost
+    # THIS drive; read LAST instead, through the same reorder as a title
+    # rip's suspect offsets (see `hint` below), so everything else is banked
+    # before any of them is touched. An earlier run on the other drive left
+    # them SKIPPED in the map - the skip loop below is what put them there -
+    # so they go back to untried, or the sweep would never ask for them.
+    _elsewhere = load_dead_elsewhere(image_path, _dkey, _drive)
+    if _elsewhere:
+        _who = sorted({d for _a, _b, d in dead_records(image_path, _dkey)
+                       if d and d != _drive})
+        info(f"{len(_elsewhere)} range(s) "
+             f"({sum(b - a for a, b in _elsewhere) * SectorReader.SECTOR / 1e6:.1f}"
+             f" MB) dropped the medium on {', '.join(_who)}, not on this drive "
+             f"({_drive}). Reading them last instead of skipping them.")
+        riplog("dead_elsewhere", ranges=len(_elsewhere),
+               sectors=sum(b - a for a, b in _elsewhere), drives=_who,
+               drive_id=_drive)
+        for a, c in intersect_runs([(a, b - a) for a, b in _elsewhere],
+                                   map_gaps(ranges, total_sectors,
+                                            (MAP_SKIP,))):
+            ranges = map_set(ranges, a, c, MAP_TODO)
     # A8. Before the hour, not after it. Both sources survive the image being
     # deleted now, so on a disc with a history there is something to act on at
     # the one moment a cloth is still cheaper than a re-read.
@@ -12571,6 +14349,10 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
     # further in, a failure in fh.truncate() or Progress() made the finally
     # raise NameError and bury the real error.
     lost = [None]
+    # Every control read's verdict, in order - see _control_read. Returned,
+    # so a caller can tell a run that proved its drive from one that could
+    # not.
+    controls = []
     slowed = [False]
     # ...AND WHETHER THE DRIVE MAY HAVE CAPPED ITSELF, which is a different
     # question and the one that cost 37 minutes.
@@ -12600,6 +14382,7 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
     #
     # Cost on that disc: 36 GB at 9.05 instead of ~20 MB/s is about 37
     # minutes, on a sweep that took 98.
+    # DRIVE-TUNED(BU40N) may_be_slow: held 9.05 MB/s (2x) for 36 GB after two refusals (Empire) -> rate after an error with no speed command, and LibreDrive state. See DRIVE-TUNING.md.
     may_be_slow = [False]
     # Times the drive has been lost and waited back this run. Read by
     # speed_up (a drive that has died once stays capped) and by the phase
@@ -12609,7 +14392,8 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
     # budget check in attempt(): on the drive this was written for, the
     # second refusal after a replug is what drops the medium, at any speed.
     fights = [0]
-    fight_budget = max(0, int(sget(settings or {}, "video.fight_budget", 0)
+    # DRIVE-TUNED(BU40N) video.fight_budget: 2nd refusal after a replug dropped the medium (4 trials, any speed) -> does this drive wedge on repeated refusals. See DRIVE-TUNING.md.
+    fight_budget = max(0, int(sget(settings, "video.fight_budget", 0)
                               or 0))
     # Sectors marked bad by a BIG-BLOCK read, which tested no sector
     # individually, and the sectors a single-sector pass has actually
@@ -12620,6 +14404,11 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
     # untried before this run reports anything.
     provisional = []
     walked = []
+    # SECTORS A SINGLE-SECTOR ASK REFUSED, this run. The map cannot say this:
+    # a refused block marks all sixteen sectors bad, and fifteen of them were
+    # never asked. The island fill reads this to avoid re-asking a measured
+    # refusal without stepping over provisional ground that may be readable.
+    said_no = set()
     # Every band a read failed in, so phase 4 knows where to look. Measuring
     # the whole disc for fabrication would be minutes of hashing to prove that
     # the parts that read first time read correctly.
@@ -12896,6 +14685,7 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                 return
             # A QUARTER of the best, and the best has to be a real rate -
             # otherwise the first slow window of a run is its own baseline.
+            # DRIVE-TUNED(BU40N) _watch_rate: quarter-of-best trigger, rest-then-speed rungs, from 13 collapses on this drive -> collapse depth and what ends one, control arm on. See DRIVE-TUNING.md.
             if _best < RATE_FLOOR_MBPS or mbps > _best / 4.0:
                 _rate[6] = 0
                 return
@@ -13250,6 +15040,7 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
         # anyone with a drive that behaves differently can turn it back on and
         # it
         # will do exactly what it did. The DEFAULT is what changed.
+        # DRIVE-TUNED(BU40N) slow_x: SET SPEED refused in error recovery, a 2x cap ignored when accepted (Justice League 18.75 MB/s) -> is a mid-trouble cap obeyed. See DRIVE-TUNING.md.
         def slow_down():
             """Cap the drive while it is in trouble, and say so once.
 
@@ -13277,6 +15068,7 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                      f"({int(base * slow_x)} KB/s) until it reads cleanly "
                      f"again.")
 
+        # DRIVE-TUNED(BU40N) may_be_slow: speed_up re-asserts full speed after any refusal; this drive stayed at 2x for 36 GB -> rate after an error with no speed command. See DRIVE-TUNING.md.
         def speed_up():
             """Back to full speed once it is reading again.
 
@@ -13374,6 +15166,11 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                     return
                 flush_map()
                 pend[0], pend[1], pend[2] = start, count, status
+
+            def condemn(start, count):
+                """A refused read, recorded - see map_condemn."""
+                flush_map()
+                ranges[:] = map_condemn(ranges, start, count)
 
 
             # WHAT THE STRIP SHOULD ZOOM IN ON, for a phase whose list is
@@ -13534,6 +15331,7 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                 focus_read(at, n)
                 if watch:
                     watch.activity()
+                _t_ask = time.time()
                 try:
                     data = reader.read_at(at, n, tries=1)
                 except OSError:
@@ -13554,7 +15352,8 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                         map_save(map_path, ranges, meta)
                         save_dead_ranges(
                             image_path, [(at, at + n)], key=_dkey,
-                            label=label, total_sectors=total_sectors)
+                            label=label, total_sectors=total_sectors,
+                            drive=_drive)
                         riplog("medium_gone", sector=at, count=n,
                                gb=round(at * 2048 / 1e9, 3), win=0,
                                took_s=0.0)
@@ -13563,7 +15362,17 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                             f"({at * SectorReader.SECTOR / 1e9:.2f} GB). "
                             f"Everything from here is recorded as untried, "
                             f"not bad.")
-                    note_map(at, n, MAP_BAD)
+                    condemn(at, n)
+                    # EVERY REFUSAL A WALK OR PROBE MAKES, however quick. The
+                    # watchdog's read_gave_up is written only for a read it
+                    # had already called slow, so the refusals that answer in
+                    # a second or two - the walks' commonest - never reached
+                    # the riplog, and measurements/what_the_refusals_say.py
+                    # had to be read as a lower bound. The main loop has
+                    # logged read_error for every failure all along; this is
+                    # the same record for the reads that do not go through it.
+                    riplog("walk_refused", phase=label, sector=at, count=n,
+                           took_s=round(time.time() - _t_ask, 2))
                     # WHAT THIS READ ACTUALLY MEASURED. The main loop has
                     # kept this book since MAP_SKIP existed - provisional is
                     # ground condemned by a read too wide to blame a sector
@@ -13579,6 +15388,7 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                     # the main loop, in the other place that reads.
                     if n == 1:
                         walked.append((at, n))
+                        said_no.add(at)
                     else:
                         provisional.append((at, n))
                     tried_now += n
@@ -13639,6 +15449,7 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                 # still has to happen.
                 return _a <= x and x + n <= _a + _c and _st == MAP_DONE
 
+            # DRIVE-TUNED(BU40N) walk_fwd_to_bad: asks wide because a refused 16-sector block costs 3.64 s, re-widens because blocks refuse whole and read singly -> refusal cost by size. See DRIVE-TUNING.md.
             def walk_fwd_to_bad(at, stop, start_wide=None):
                 """Forwards from `at`, banking as it goes, until one refuses.
                 Returns the refusing sector, or None if none did.
@@ -13716,6 +15527,7 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                             wide, singles = big_block, 0
                 return None
 
+            # DRIVE-TUNED(BU40N) walk_back_to_bad: blocks at 3.64 s a refusal beat singles (570 s for 32 MB on Top Gun at 11 MB/s bulk) -> refusal cost by size, single vs bulk rate. See DRIVE-TUNING.md.
             def walk_back_to_bad(at, floor):
                 """The same, backwards from `at` down to `floor`.
 
@@ -13788,8 +15600,20 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                 island's own edges, which is what makes it usable film rather
                 than a sector that happened to read.
                 """
-                r = walk_fwd_to_bad(at + 1, hi)
-                lft = walk_back_to_bad(at - 1, lo)
+                # A WINDOW EDGE THAT ALREADY REFUSED IS NOT ASKED AGAIN. The
+                # island windows end at a bracket's edges, which the bracket
+                # measured with single-sector asks, and walking up to them
+                # re-paid a block ask and a single ask each time to hear the
+                # same refusal. Stopping one short and reporting the edge
+                # returns exactly what walking into it would have.
+                top = hi - 1 if (hi - 1) in said_no else hi
+                bottom = lo + 1 if lo in said_no else lo
+                r = walk_fwd_to_bad(at + 1, top)
+                if r is None and top < hi:
+                    r = top
+                lft = walk_back_to_bad(at - 1, bottom)
+                if lft is None and bottom > lo:
+                    lft = lo
                 return (lo if lft is None else lft + 1,
                         hi if r is None else r)
 
@@ -13857,14 +15681,7 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                     if b <= a:
                         return
                     banked.append((a, b))
-                    banked.sort()
-                    out = []
-                    for x, y in banked:
-                        if out and x <= out[-1][1]:
-                            out[-1] = (out[-1][0], max(out[-1][1], y))
-                        else:
-                            out.append((x, y))
-                    banked[:] = out
+                    banked[:] = _coalesce_spans(banked)
 
                 def room(at, lo, hi):
                     """(lo, hi) clipped to the banked runs either side of
@@ -13882,6 +15699,86 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                 def out_from(at, lo, hi):
                     a, b = walk_out(at, lo, hi)
                     merge_in(min(a, at), max(b, at + 1))
+
+                # THE ERROR-CORRECTION UNIT, which is what the fill steps by
+                # once a sector has refused. See the note at the jump below.
+                _unit = ecc_cluster(kind)
+                _fill = {"jumps": 0, "backfilled": 0}
+
+                def refused(x):
+                    """Did a single-sector ask refuse sector x in this run?
+
+                    NOT "does the map call it bad". A refused BLOCK marks all
+                    sixteen of its sectors bad, provisionally, and fifteen of
+                    them were never asked - the sweep's block around a
+                    bracket's left edge is exactly that. Treating those as
+                    refused skipped readable film in the first version of
+                    this, caught by the suite. `said_no` holds only sectors
+                    the drive declined on their own.
+                    """
+                    return x in said_no
+
+                # DRIVE-TUNED(BU40N) island_fill_cluster_step: refused clusters here are both lone refusals with readable neighbours and dead runs, and a small refusal costs ~4 s -> refusal cost by size and whether a refused sector's neighbours read. See DRIVE-TUNING.md.
+                def step_past(edge, hi):
+                    """(where to resume, the stepped-over tail or None) after
+                    a refusal at `edge`, inside a window ending at `hi`."""
+                    stop = min((edge // _unit + 1) * _unit, hi)
+                    if _unit > 1 and stop > edge + 1:
+                        _fill["jumps"] += 1
+                        return stop, (edge + 1, stop)
+                    return edge + 1, None
+
+                def backfill(lo, hi):
+                    """The rest of a refused cluster, asked from its FAR end,
+                    once the cluster after it has answered.
+
+                    At most one refusal. The first sector that refuses going
+                    backwards is that cluster's damage, and the sectors between
+                    it and the refusal that started this stay unasked - which
+                    the map already says, because a bracket's interior is
+                    recorded as skipped until something reads it. Nothing here
+                    condemns a sector nobody asked about.
+                    """
+                    # Only the part below any film already banked inside it:
+                    # an earlier walk may have come down into this cluster
+                    # from the other side, and its edge is then the answer.
+                    for a, _b in banked:
+                        if lo <= a < hi:
+                            hi = a
+                            break
+                    if hi <= lo or refused(hi - 1):
+                        return
+                    got = bank(hi - 1, 1)
+                    if got <= 0:
+                        return
+                    rr = walk_back_to_bad(hi - 2, lo) if hi - 2 >= lo else None
+                    start = lo if rr is None else rr + 1
+                    _fill["backfilled"] += hi - start
+                    merge_in(start, hi)
+                    # SCATTERED, NOT DEAD. A second refusal part-way down
+                    # means the cluster has refused sectors at both ends of
+                    # an untried middle - and on this drive that middle often
+                    # reads: within a run, 384 of 433 clusters with a
+                    # single-sector refusal had exactly one, which is
+                    # Cinderella's partial-cluster result again (see
+                    # measurements/what_the_refusals_say.py, which also shows
+                    # dead runs are common once a disc's runs are pooled).
+                    # So the middle is walked forwards from the near end,
+                    # one sector first, and abandoned only when a sector
+                    # refuses straight after another - two in a row, the
+                    # shape of a dead run rather than a marginal sector.
+                    x = lo
+                    while rr is not None and x < rr:
+                        e = walk_fwd_to_bad(x, rr, start_wide=1)
+                        if e is None:
+                            _fill["backfilled"] += rr - x
+                            merge_in(x, rr)
+                            break
+                        _fill["backfilled"] += e - x
+                        merge_in(x, e)
+                        if e == x:
+                            break
+                        x = e + 1
 
                 # THE PHASE'S OWN DEADLINE, replacing backtrack's for the
                 # length of it. Put back at each of the three exits rather
@@ -14022,7 +15919,16 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                     # the disc actually refused against 4,936 MB written off
                     # unasked. 144 to 1.
                     _dry = 0
+                    _fill["jumps"] = _fill["backfilled"] = 0
+                    # (lo, hi): the untried rest of the last refused cluster.
+                    _gap = None
                     x = L
+                    if refused(L):
+                        # THE LEFT EDGE IS A MEASURED REFUSAL - that is what
+                        # made it the edge - so the fill starts past it
+                        # rather than paying a block ask and a single ask to
+                        # hear the same answer again.
+                        x, _gap = step_past(L, R)
                     while x < R and _dry < ISLAND_FILL_DRY_REFUSALS:
                         if lost[0] is not None or out_of_time():
                             break
@@ -14030,17 +15936,29 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                         if win is None:
                             # Already film. banked runs are sorted, so the
                             # next unread ground is past this one.
+                            if _gap and _gap[1] == x:
+                                backfill(*_gap)
+                            _gap = None
                             nxt = next((b for a, b in banked if a <= x < b),
                                        x + 1)
                             x = max(nxt, x + 1)
                             continue
                         _from = max(x, win[0])
                         if _from >= win[1]:
+                            _gap = None
                             x = win[1]
                             continue
+                        if _from == R - 1 and refused(_from):
+                            break           # the far edge, measured already
                         edge = walk_fwd_to_bad(_from, win[1])
                         if lost[0] is not None:
                             break
+                        # The cluster after a refusal answered: its
+                        # predecessor's tail is worth one question.
+                        if (_gap and _gap[1] == _from
+                                and (edge is None or edge > _from)):
+                            backfill(*_gap)
+                        _gap = None
                         if edge is None:
                             merge_in(_from, win[1])
                             x = win[1]
@@ -14053,7 +15971,44 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                             _dry = 0
                         else:
                             _dry += 1
-                        x = edge + 1
+                        # STEP TO THE NEXT CLUSTER, NOT THE NEXT SECTOR.
+                        #
+                        # A drive corrects a Blu-ray in 32-sector clusters,
+                        # and where a small ask refuses the whole cluster
+                        # usually refuses with it: BACKLOG 8, ten clusters
+                        # where an 8-sector ask refused, and a full cluster
+                        # read of each recovered nothing either. Stepping to
+                        # edge + 1 therefore walked a dead cluster one sector
+                        # at a time - a 16-sector ask and a single-sector ask
+                        # per sector, both refused - and six of those in a
+                        # row spent the dry budget INSIDE ONE CLUSTER, so the
+                        # fill left the rest of the bracket unasked. Measured
+                        # 27 Sep over logs/rips: 365 to 480 of the 897
+                        # refusals on record (per run, per disc) were asked
+                        # inside a cluster that had already refused a
+                        # single-sector ask - measurements/
+                        # what_the_refusals_say.py.
+                        #
+                        # So the walk resumes at the next cluster boundary,
+                        # and the dry budget now counts dead CLUSTERS. The
+                        # tail it stepped over is not written off: once the
+                        # next cluster answers, backfill() asks for it from
+                        # its far end, which costs one refusal on a dead
+                        # cluster and nothing on marginal ground - the Puss
+                        # In Boots shape, a lone refused sector with readable
+                        # film right after it, still comes back whole.
+                        #
+                        # The step stops early where the window does - at
+                        # film an earlier walk banked, whose edge is then the
+                        # next cluster's answer - or at the bracket's far edge.
+                        x, _gap = step_past(edge, win[1])
+                    # A loop that ends on a jump - the dry budget, or the
+                    # bracket's far edge - never asked the next cluster, so
+                    # nothing says the tail is worth a question. It stays
+                    # skipped, which is what the map already calls it.
+                    riplog("island_fill", sector=L, left_edge=L, right_edge=R,
+                           jumps=_fill["jumps"],
+                           backfilled=_fill["backfilled"], dry=_dry)
                     focus_end()
                 # BACK TO BACKTRACK'S CLOCK for whatever runs after this.
                 phase_until[0] = _was_until
@@ -14155,6 +16110,7 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                 # costs is the OTHER 92.5%, where the same refusal is paid
                 # for twice - a median 2.0 s on this corpus and 181 s on this
                 # disc. The answer the walk returns is identical either way.
+                # DRIVE-TUNED(BU40N) bracket_damage: re-asking the refused block cost a median 2.0 s here, 181 s on Guardians; 18 of 241 read clean -> refusal cost of an immediate re-ask. See DRIVE-TUNING.md.
                 L = walk_fwd_to_bad(lo, min(end, lo + asked), start_wide=1)
                 # The left edge is measured; everything after this is the
                 # search for the far one.
@@ -14295,6 +16251,7 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                 area, and its whole design is to take the good parts first and
                 schedule the slow ones for later.
                 """
+                # DRIVE-TUNED(BU40N) leave_band: first jump 64 MB from four damage extents (8-138 MB); a jump that lands short costs ~262 s refusals -> full-budget cost, damage extents. See DRIVE-TUNING.md.
                 step = max(1, int(skip_sectors) >> 3)
                 jump = min(room, step << min(skips[0], 4))
                 skips[0] += 1
@@ -14614,7 +16571,7 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                                 image_path,
                                 [(pos, pos + min(n, max(1, big_block)))],
                                 key=_dkey, label=label,
-                                total_sectors=total_sectors)
+                                total_sectors=total_sectors, drive=_drive)
                             riplog("medium_gone", sector=pos, count=n,
                                    gb=round(pos * 2048 / 1e9, 3),
                                    win=err_win,
@@ -14624,13 +16581,14 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                                 f"{pos} ({pos * SectorReader.SECTOR / 1e9:.2f} "
                                 f"GB). Everything from here is recorded as "
                                 f"untried, not bad.")
-                        ranges[:] = map_set(ranges, pos, n, MAP_BAD)
+                        condemn(pos, n)
                         # FINE GRANULARITY FROM HERE. A big read on damaged
                         # disc writes off a megabyte for one bad sector -
                         # measured, a 1024-sector block condemned while
                         # sectors inside it read fine. See read_block_fast_mb.
                         fast_ok[0] = False
                         clean_run[0] = 0
+                        # DRIVE-TUNED(BU40N) HARD_FAIL_SECONDS: full budget 260-264 s, nothing seen between 14 s and 170 s (106 failures) -> full-budget refusal duration. See DRIVE-TUNING.md.
                         if read_took >= HARD_FAIL_SECONDS:
                             hard[0] += 1
                         # A3: REOPEN AFTER EVERY READ ERROR, once the drive is
@@ -14648,6 +16606,7 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                         # anything asked whether the MEDIUM had gone, and two
                         # imager tests caught it at once: a disc of mines
                         # reported drive_losses 0 and lost None.
+                        # DRIVE-TUNED(BU40N) reopen_on_error: Cinderella sat at 0.15-0.4 MB/s after one bad block on the old handle -> rate after an error, with and without a reopen. See DRIVE-TUNING.md.
                         try:
                             reader.reopen()
                         except Exception:                        # noqa: BLE001
@@ -14657,6 +16616,8 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                             provisional.append((pos, n))
                         else:
                             walked.append((pos, n))
+                        if n == 1:
+                            said_no.add(pos)
                         troubled.append((pos, pos + n))
                         # EVERY failed read, with where and how big. This is
                         # the series that answers "does this drive always fail
@@ -15130,9 +17091,9 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
             back with different content, so a cluster-sized probe reports
             readable sectors as dead.
             """
+            # DRIVE-TUNED(BU40N) _probe_unread: one-sector probes, since this drive refused a whole cluster (260 s) whose sectors read singly -> cluster atomicity on this drive. See DRIVE-TUNING.md.
             _unit = ecc_cluster(kind)
-            _per = max(1, int(BISECT_MIN_SECONDS * BD_FEATURE_BYTES_PER_SEC
-                              // SectorReader.SECTOR))
+            _per = playback_seconds_to_sectors(BISECT_MIN_SECONDS)
 
             def _wanted(count):
                 """Probes this stretch earns. One per BISECT_MIN_SECONDS."""
@@ -15228,13 +17189,174 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                      f"probed at all; --retry-skipped comes back for them.")
             map_save(map_path, ranges, meta)
 
+        def _control_read(why):
+            """Prove the drive hands back the bytes the image already holds.
+
+            See CONTROL_READ_SECTORS. `why` is "drive loss" or "resume".
+            Returns the verdict, which is also appended to `controls`:
+            "match", "match after re-enable", "mismatch" (lost[0] is set and
+            the run stops), "refused" or "skipped" (the run reads on).
+            """
+            SEC = SectorReader.SECTOR
+            said = {"drive loss": "after the drive came back",
+                    "resume": "on resuming"}.get(why, why)
+            if not units:
+                # No film extents means a whole-disc image or a DVD, where
+                # there is no protected stream to compare inside - see
+                # control_read_site. Recorded, not printed: it is the
+                # ordinary case for those, not news.
+                riplog("control_read", why=why, result="skipped",
+                       reason="no film extents")
+                controls.append("skipped")
+                return "skipped"
+            clear = CONTROL_CLEARANCE_SECTORS
+            avoid = ([(max(0, a - clear), (b - a) + 2 * clear)
+                      for a, b in troubled]
+                     + [(max(0, a - clear), c + 2 * clear)
+                        for a, c, st in ranges if st == MAP_BAD]
+                     + [(max(0, a - clear), c + 2 * clear)
+                        for a, c in list(deferred)
+                        + (load_undec_sectors(image_path)
+                           if image_path else [])]
+                     # EVERY drive's dead ranges, this one's or not: this
+                     # read is optional and a mine is not.
+                     + [(max(0, a - MINE_BERTH_SECTORS),
+                         (b - a) + 2 * MINE_BERTH_SECTORS)
+                        for a, b in load_dead_ranges(image_path, _dkey)]
+                     + [(a, b - a) for a, b in
+                        (load_suspect(image_path, total_sectors)
+                         if image_path else [])])
+            site = control_read_site(ranges, units, avoid,
+                                     min(CONTROL_READ_SECTORS,
+                                         ecc_cluster(kind)))
+            if site is None:
+                info(f"No control read {said}: no read ground inside the "
+                     f"film is clear of known trouble, so there is nothing "
+                     f"banked to compare the drive against.")
+                riplog("control_read", why=why, result="skipped",
+                       reason="no clean film ground read")
+                controls.append("skipped")
+                return "skipped"
+            at, n = site
+
+            def _once(step):
+                """One comparison, asked up to CONTROL_REFUSED_TRIES times.
+                The comparison dict, or None if every ask was refused."""
+                fresh = None
+                for k in range(CONTROL_REFUSED_TRIES):
+                    cur_read[:] = [at, n, time.time()]
+                    if watch:
+                        watch.activity()
+                    try:
+                        fresh = reader.read_at(at, n, tries=1)
+                    except OSError as e:
+                        riplog("control_read", why=why, step=step,
+                               sector=at, count=n, result="refused",
+                               attempt=k + 1, error=str(e)[:160])
+                    finally:
+                        cur_read[:] = []
+                    if fresh is not None:
+                        break
+                    if k + 1 < CONTROL_REFUSED_TRIES:
+                        try:
+                            reader.rest(CONTROL_REFUSED_REST_S)
+                        except OSError:
+                            pass
+                if fresh is None:
+                    return None
+                # The image's copy, through the handle every read of this
+                # run was written with - flushed first, so what is compared
+                # is what is on disk and not what is still in the buffer.
+                fh.flush()
+                _was = fh.tell()
+                fh.seek(at * SEC)
+                held = fh.read(n * SEC)
+                fh.seek(_was)
+                got = control_compare(held, fresh, SEC)
+                riplog("control_read", why=why, step=step, sector=at,
+                       count=n, result="match" if got["same"] else "mismatch",
+                       **{k2: v for k2, v in got.items() if k2 != "same"})
+                return got
+
+            first = _once("first")
+            if first is None:
+                warn(f"Control read {said}: {n} sectors at {at:,} refused "
+                     f"{CONTROL_REFUSED_TRIES} times. Reading on without a "
+                     f"comparison.")
+                controls.append("refused")
+                return "refused"
+            if first["same"]:
+                info(f"Control read {said}: {n} sectors at {at:,} match the "
+                     f"image byte for byte.")
+                controls.append("match")
+                return "match"
+            again = _once("again")
+            if again is not None and again["same"]:
+                info(f"Control read {said}: {n} sectors at {at:,} differed "
+                     f"from the image once and matched on a second read.")
+                controls.append("match")
+                return "match"
+            warn(f"Control read {said}: {n} sectors at {at:,} differ from the "
+                 f"image - {first['differ']:,} of {n * SEC:,} bytes, the "
+                 f"first at byte {first['first_diff']:,}"
+                 + ("; every sector's first 16 bytes agree"
+                    if first["bus_pattern"] else "")
+                 + ("; the image holds zeros there"
+                    if first["held_zero"] else "")
+                 + ".")
+            info("Running MakeMKV against the disc to switch LibreDrive back "
+                 "on, then reading the same sectors again.")
+            wake = getattr(reader, "reenable_libredrive", None)
+            if callable(wake):
+                try:
+                    woke = dict(wake(settings) or {})
+                except OSError as e:
+                    riplog("libredrive_reenable", why=why, ran=True,
+                           reopened=False, error=str(e)[:160])
+                    lost[0] = (f"the drive would not reopen after MakeMKV "
+                               f"opened the disc: {e}")
+                    controls.append("mismatch")
+                    return "mismatch"
+            else:
+                woke = {"ran": False,
+                        "reason": "this reader cannot run MakeMKV"}
+            riplog("libredrive_reenable", why=why,
+                   **{k: v for k, v in woke.items() if k != "why"})
+            if not woke.get("ran"):
+                warn(f"MakeMKV did not run: {woke.get('reason')}.")
+            after = _once("after re-enable")
+            if after is not None and after["same"]:
+                ok(f"After MakeMKV opened the disc, {n} sectors at {at:,} "
+                   f"match the image. Reading on.")
+                controls.append("match after re-enable")
+                return "match"
+            # STOPPED, NOT CONDEMNED. Nothing past here is marked at all -
+            # the map keeps calling it untried, which it is - and a re-run
+            # opens with this same comparison, so it reads on only once the
+            # drive agrees with the image again.
+            lost[0] = (f"{said}, the drive returned different bytes from the "
+                       f"image at sector {at:,}"
+                       + (" and still did after MakeMKV opened the disc"
+                          if woke.get("ran") else "")
+                       + "; nothing more was read")
+            err(f"Imaging stopped: {lost[0]}.")
+            info("Open the disc in MakeMKV once, then run this again - it "
+                 "starts with the same comparison, and reads on only if it "
+                 "matches.")
+            controls.append("mismatch")
+            return "mismatch"
+
         def strip_mined(runs):
             """runs, minus a MINE_BERTH_SECTORS berth around every range that
-            has ever killed the drive on this image. The berth stays untried
-            in the map; --retry-skipped is the deliberate way back in."""
-            dead = load_dead_ranges(image_path, _dkey) if image_path else []
+            has ever killed THIS drive on this image. The berth stays untried
+            in the map; --retry-skipped is the deliberate way back in. Ranges
+            another drive died on get no berth - they are read last instead,
+            see _elsewhere."""
+            dead = (load_dead_ranges(image_path, _dkey, _drive)
+                    if image_path else [])
             if not dead:
                 return list(runs)
+            # DRIVE-TUNED(BU40N) MINE_BERTH_SECTORS: berth width is disc damage; the price of a miss is a BU40N replug -> does this drive wedge on known killer ranges at all. See DRIVE-TUNING.md.
             pad = merge_runs([(max(0, a - MINE_BERTH_SECTORS),
                                min(total_sectors, b + MINE_BERTH_SECTORS)
                                - max(0, a - MINE_BERTH_SECTORS))
@@ -15343,6 +17465,7 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                     focus_end()
                     warn(f"{label}: {e}")
                     died[0] += 1
+                    # DRIVE-TUNED(BU40N) DRIVE_LOSS_BUDGET: sized for a drive that wedged up to 5 times in one run (Harry Potter 6) -> how often this drive loses the medium. See DRIVE-TUNING.md.
                     if died[0] >= DRIVE_LOSS_BUDGET:
                         warn(f"The drive has been lost {died[0]} times this "
                              f"run - stopping here rather than spending it. "
@@ -15350,6 +17473,7 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                              f"re-running resumes past the dead ranges.")
                         lost[0] = str(e)
                         return got
+                    # DRIVE-TUNED(BU40N) wait_for_drive: a lost BU40N comes back only through a replug, so the run waits for one -> does this drive self-recover, and is LibreDrive back after. See DRIVE-TUNING.md.
                     if (wait_minutes is None
                             or not reader.await_return(
                                 wait_minutes, settings=settings,
@@ -15367,6 +17491,15 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                     # Straight to the cap, before the first read: the drive
                     # just died in this neighbourhood at the old speed.
                     slow_down()
+                    # AND PROVE IT BEFORE BANKING ANYTHING. A replug of this
+                    # drive is a power cycle, a power cycle removes
+                    # LibreDrive, and without it a bus-encrypted disc reads
+                    # back as ciphertext with no error - see
+                    # CONTROL_READ_SECTORS. Every read from here on would be
+                    # written into the image as recovered.
+                    _control_read("drive loss")
+                    if lost[0] is not None:
+                        return got
                     # Recomputed from the MAP, not the original run list.
                     # attempt() walks whatever it is handed from the start,
                     # so re-passing `runs` sent a resumed sweep back to
@@ -15391,12 +17524,28 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
         # retry, and the verify. The retry keeps its old name in the log so a
         # run can be compared with the ones on record.
         phase_total = 3 if (verify and units) else 2
+        # A RESUME PROVES THE DRIVE FIRST, for the same reason a loss does:
+        # a power cycle between two runs - a replug, a reboot, the drive
+        # moved to another port - removes LibreDrive exactly as one mid-run
+        # does, and nothing between the runs need have opened the disc in
+        # MakeMKV. With lost[0] set, every phase below declines to start.
+        if _resumed:
+            _control_read("resume")
         say("")
         info(f"Phase 1 of {phase_total}: reading disc to iso")
         todo = map_gaps(ranges, total_sectors, (MAP_TODO,))
         if only:
             todo = intersect_runs(todo, merge_runs(only))
         hint = load_suspect(image_path, total_sectors) if image_path else []
+        if _elsewhere:
+            # WITH THEIR BERTH. Not as a no-go zone - this drive reads it -
+            # but damage that dropped the medium is physical and contiguous
+            # (see MINE_BERTH_SECTORS), so the ground beside another drive's
+            # mine is the likeliest trouble on the disc and waits with it.
+            hint = sorted(list(hint) + [
+                (max(0, a - MINE_BERTH_SECTORS),
+                 min(total_sectors, b + MINE_BERTH_SECTORS))
+                for a, b in _elsewhere])
         if hint:
             # Everything else first, then the places a previous attempt
             # complained about. The sweep is in disc order, so damage at 37%
@@ -15725,7 +17874,7 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
             # walk them. It used to sit in front of the backtrack; this is now
             # the phase that does the walking.
             if repair_effort(settings)[0] == "ask" and not ASSUME_YES:
-                _min = ask_repair_effort(settings, bad, _min)
+                _min = ask_repair_effort(settings, bad)
             bad, tiny = split_by_worth(
                 bad, _min, keep=volume_structure_runs(total_sectors))
             if tiny:
@@ -15751,6 +17900,7 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                      f"{_thr:.3g}s of film - {_why}: "
                      + ", ".join(hole_note(a, c, _feat0) for a, c in tiny))
                 info(f"  A sector-by-sector walk is declined here because a "
+                     # DRIVE-TUNED(BU40N) cost_figures_shown: 13.1 s a dead sector (single-sector median, n=180, before 3 Sep) -> single-sector refusal cost. See DRIVE-TUNING.md.
                      f"DEAD sector costs about 13.1 s. Measured against "
                      f"that, "
                      f"the one time this project walked a 33.6 MB hole it "
@@ -15794,7 +17944,77 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                      "disc for no reason.")
                 break
 
-        if verify and units and troubled and lost[0] is None:
+        # THE DISC'S OWN HASHES, BEFORE PHASE 4 DECIDES WHERE TO LOOK. Phase 4
+        # only ever looked beside a read that FAILED, and a drive can hand
+        # over wrong bytes with no failure anywhere near: LG's "jamless play"
+        # returns garbage rather than stall, and a replayed buffer is
+        # returned without an error by definition. The content hash table
+        # names every 96-sector stretch of the film the image has wrong,
+        # wherever it is. See content_hash_check.
+        #
+        # While the drive is still open, because this is the one moment a
+        # re-read costs nothing but drive time. Nothing when the table is
+        # not in the image - an image begun before feature_plan asked for it
+        # - and phase 4 then runs exactly as it did.
+        _chp, _cht = None, {}
+        if verify and units and lost[0] is None and not cancel_requested():
+            fh.flush()
+            _hlab = "checking the film's hashes"
+
+            def _htick(f, _lab=_hlab):
+                prog.update(min(1.0, f), label=_lab)
+                if watch is not None:
+                    watch.ping("content hash check")
+            try:
+                _chp = content_hash_plan_for_image(image_path, ranges)
+                if _chp.get("units"):
+                    prog.reset(_hlab, reason=_hlab)
+                    _cht = content_hash_verify(
+                        image_path, _chp, ranges,
+                        within=merge_runs([(l0, n0) for l0, n0, *_r in units]),
+                        tick=_htick)
+                    prog.update(1.0, label=_hlab)
+            except Exception as e:                               # noqa: BLE001
+                _chp, _cht = None, {}
+                warn(f"The content hash check failed: {e}")
+            if _cht:
+                riplog("verify_content_hash", checked=_cht["checked"],
+                       matched=_cht["matched"], failed=_cht["failed"],
+                       holes=_cht["holes"], order=_cht["order"],
+                       failed_sectors=runs_sectors(_cht["failed_runs"]))
+                say("")
+                if _chp.get("bus_encryption"):
+                    warn("The disc's content certificate sets the "
+                         "bus-encryption flag. A raw image of this disc is "
+                         "only usable if LibreDrive was active for every "
+                         "read.")
+                if _cht["failed"] and not _cht["matched"]:
+                    # EVERY UNIT, NOT PLACES. Phase 4 re-reads places; a film
+                    # with no unit matching is either a table this check
+                    # reads wrongly or bytes wrong by the whole session - the
+                    # bus encryption above, or The Martian's image, 99% of
+                    # whose payload differed from the disc while its
+                    # plaintext files matched. Neither is answered by
+                    # re-reading 27 GB band by band, several passes each,
+                    # before the run can end. The salvage records them for
+                    # a retry the owner chooses to spend.
+                    err(f"None of {_cht['checked']:,} hash units of the film "
+                        f"the map calls read match the disc's content hash "
+                        f"table. Phase 4 does not re-read them.")
+                    _cht = dict(_cht, failed_runs=[])
+                elif _cht["failed"]:
+                    warn(f"{_cht['failed']:,} of {_cht['checked']:,} hash "
+                         f"units of the film the map calls read do not match "
+                         f"the disc's content hash table - "
+                         f"{runs_sectors(_cht['failed_runs']) * SectorReader.SECTOR / 1e6:.2f}"
+                         f" MB in {len(_cht['failed_runs'])} run(s).")
+                elif _cht["checked"]:
+                    ok(f"All {_cht['checked']:,} hash units of the film the "
+                       f"map calls read match the disc's content hash table.")
+        _cht_bad = list(_cht.get("failed_runs") or ())
+        _cht_good = list(_cht.get("matched_runs") or ())
+        # DRIVE-TUNED(BU40N) phase4_troubled_bands: this drive's replay (LG Jamless Play) was only ever found beside refusals, so without a content hash table phase 4 still looks only there -> duplicate rate over bands that swept clean. See DRIVE-TUNING.md.
+        if verify and units and (troubled or _cht_bad) and lost[0] is None:
             # PHASE 4. Everything above trusts the drive: a read that returned
             # bytes without an error is recorded as recovered. Measured, that
             # is not safe - a drive that has given up replays its own read
@@ -15805,8 +18025,28 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
             info(f"Phase {phase_total} of {phase_total}: checking for "
                  f"jamless play lies and other trouble")
             pad = 1 << 13                # 16 MB either side
+            # AND EVERY HASH UNIT THAT FAILS, as a band of its own, padded by
+            # nothing: the hash already says exactly which 96 sectors.
             bands = merge_runs([(max(0, a - pad), (b - a) + 2 * pad)
-                                for a, b in troubled])
+                                for a, b in troubled] + _cht_bad)
+            # ONE BAND PER EXTENT. The loop below clamps a band to the first
+            # extent it overlaps, which silently dropped whatever of it lay
+            # in the next one - harmless while every band was a 16 MB pad
+            # around a failure, and not once a band can be a failed hash
+            # unit's second piece.
+            bands = sorted((max(a, l0), min(a + c, l0 + n0) - max(a, l0))
+                           for a, c in bands for l0, n0, *_r in units
+                           if min(a + c, l0 + n0) > max(a, l0))
+            # Where the hash units are, for verified_reread. Only once some
+            # unit has matched: until then the table has not shown that this
+            # check reads it rightly, and an unprovable unit keeps a re-read
+            # going pass after pass.
+            _hu_all = ([u for u in _chp["units"] if len(u[1]) == 1]
+                       if _cht and _chp and _cht.get("matched") else [])
+            _hu_at = [u[0] for u in _hu_all]
+            _hfn = (cht_hasher({"aacs2": _chp.get("aacs2"),
+                                "order": _cht.get("order")})
+                    if _hu_all else None)
             checked = fixed = 0
             # PHASE 4 HAD NO BAR AT ALL. Every other phase resets the bar and
             # fills it; this one only printed lines, so the strip sat holding
@@ -15858,36 +18098,77 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                     # honest to say about this band.
                     continue
                 checked += 1
-                n, distinct, dup = duplicate_sector_rate(
-                    image_path, a * 2048, min(1 << 25, c * 2048))
-                if not n:
-                    continue
-                riplog("verify_band", sector=a, count=c,
-                       gb=round(a * 2048 / 1e9, 3), sectors=n,
-                       distinct=distinct, duplicated=round(dup, 4),
-                       fabricated=bool(dup >= FABRICATION_RATE))
-                # SAY WHICH WINDOW, NOT JUST THE PERCENTAGE. Asked 31 Aug
-                # and the reading was the natural one: "31.73 GB: 35.6% of
-                # sectors DUPLICATED" looks like a claim about a third of the
-                # film. It is a claim about ONE band of at most 32 MB, and the
-                # offset in front of it is where that band starts rather than
-                # how much of the disc it covers. The counts settle it.
-                _win = min(1 << 25, c * SectorReader.SECTOR)
-                _dups = n - distinct
-                if dup < FABRICATION_RATE:
-                    info(f"  band at {a * 2048 / 1e9:6.2f} GB, "
-                         f"{_win / 1e6:.0f} MB wide: {distinct:,} of {n:,} "
-                         f"sectors distinct ({100 * dup:.1f}% repeated) - "
-                         f"read honestly.")
-                    continue
-                warn(f"  band at {a * 2048 / 1e9:6.2f} GB, {_win / 1e6:.0f} "
-                     f"MB wide: {_dups:,} of the {n:,} sectors with data "
-                     f"in it are byte-identical copies of another one "
-                     f"({100 * dup:.1f}%). Encrypted video does not repeat, "
-                     f"so the drive replayed its buffer over this band and "
-                     f"those sectors are fabricated however clean the map "
-                     f"looks.")
+                # WHAT THE DISC'S OWN HASHES ALREADY SETTLE. A band where every
+                # sector the map calls read sits in a hash unit that matches
+                # is proven read honestly - no duplicate rate, no re-read. A
+                # band holding a unit that fails is proven wrong, and the
+                # duplicate rate is no longer the question: it only decides
+                # whether to re-read, and that is decided.
+                _bad_here = (intersect_runs([(a, c)], _cht_bad)
+                             if _cht_bad else [])
+                if _cht_good and not _bad_here:
+                    _read_here = intersect_runs(
+                        [(a, c)], [(s, k) for s, k, st in ranges
+                                   if st == MAP_DONE])
+                    if _read_here and not subtract_runs(_read_here,
+                                                        _cht_good):
+                        riplog("verify_band", sector=a, count=c,
+                               gb=round(a * 2048 / 1e9, 3), hashes="match")
+                        info(f"  band at {a * 2048 / 1e9:6.2f} GB, "
+                             f"{c * SectorReader.SECTOR / 1e6:.0f} MB wide: "
+                             f"every sector the map calls read is in a hash "
+                             f"unit that matches the disc's content hash "
+                             f"table.")
+                        continue
+                if _bad_here:
+                    riplog("verify_band", sector=a, count=c,
+                           gb=round(a * 2048 / 1e9, 3), hashes="fail",
+                           failed_sectors=runs_sectors(_bad_here))
+                    warn(f"  band at {a * 2048 / 1e9:6.2f} GB, "
+                         f"{c * SectorReader.SECTOR / 1e6:.0f} MB wide: "
+                         f"{runs_sectors(_bad_here) * SectorReader.SECTOR / 1e6:.2f}"
+                         f" MB of it the map calls read does not match the "
+                         f"disc's content hash table.")
+                else:
+                    n, distinct, dup = duplicate_sector_rate(
+                        image_path, a * 2048, min(1 << 25, c * 2048))
+                    if not n:
+                        continue
+                    riplog("verify_band", sector=a, count=c,
+                           gb=round(a * 2048 / 1e9, 3), sectors=n,
+                           distinct=distinct, duplicated=round(dup, 4),
+                           fabricated=bool(dup >= FABRICATION_RATE))
+                    # SAY WHICH WINDOW, NOT JUST THE PERCENTAGE. Asked 31 Aug
+                    # and the reading was the natural one: "31.73 GB: 35.6%
+                    # of sectors DUPLICATED" looks like a claim about a third
+                    # of the film. It is a claim about ONE band of at most
+                    # 32 MB, and the offset in front of it is where that band
+                    # starts rather than how much of the disc it covers. The
+                    # counts settle it.
+                    _win = min(1 << 25, c * SectorReader.SECTOR)
+                    _dups = n - distinct
+                    if dup < FABRICATION_RATE:
+                        info(f"  band at {a * 2048 / 1e9:6.2f} GB, "
+                             f"{_win / 1e6:.0f} MB wide: "
+                             f"{distinct:,} of {n:,} sectors distinct "
+                             f"({100 * dup:.1f}% repeated) - read honestly.")
+                        continue
+                    warn(f"  band at {a * 2048 / 1e9:6.2f} GB, "
+                         f"{_win / 1e6:.0f} MB wide: "
+                         f"{_dups:,} of the {n:,} sectors with data in it "
+                         f"are byte-identical copies "
+                         f"of another one ({100 * dup:.1f}%). Encrypted video "
+                         f"does not repeat, so the drive replayed its buffer "
+                         f"over this band and those sectors are fabricated "
+                         f"however clean the map looks.")
                 hi = a + c              # already clamped to the extent above
+                # The hash units lying whole in this band, so the re-read can
+                # keep any one that hashes right and leave alone any one the
+                # image already has right. See verified_reread.
+                _hus = [(u[0], u[2]) for u in _hu_all[
+                    bisect.bisect_left(_hu_at, a):
+                    bisect.bisect_left(_hu_at, hi)]
+                    if u[0] + CHT_UNIT_SECTORS <= hi]
                 # A BAR OF ITS OWN, because this is where phase 4's time
                 # actually goes: 16 minutes of the 22 on this disc, against
                 # seconds for the duplicate scan that decides to do it. It
@@ -15927,7 +18208,8 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
                 res = verified_reread(reader, image_path, a, hi - a, base,
                                       ranges=ranges, passes=_np,
                                       watch=watch, cur=cur_read,
-                                      on_read=_rr, budget_s=_vbudget)
+                                      on_read=_rr, budget_s=_vbudget,
+                                      hash_units=_hus, hash_fn=_hfn)
                 prog.reset(_vlab, reason=_vlab)
                 fixed += res.get("good", 0)
                 map_save(map_path, ranges, meta)
@@ -16049,6 +18331,7 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
         # Dirt reads exactly like rot and this is the second time it has
         # bitten, so it is worth saying every time rather than remembering.
         info("And a refused read is not proof of damage: on one disc here, "
+             # DRIVE-TUNED(BU40N) cost_figures_shown: 260 s full retry budget (260.0-264 s, fixed in firmware) -> full-budget refusal duration. See DRIVE-TUNING.md.
              "three reads that each spent the drive's full 260-second budget "
              "all came back clean a day later, cold. Clean the disc and try "
              "again before treating any of this as permanent.")
@@ -16092,7 +18375,8 @@ def image_disc(reader, total_sectors, image_path, map_path, settings=None,   # n
     # none of which touches the disc and any of which would be drawn over.
     focus_end()
     return {"image": image_path, "map": map_path, "totals": t,
-            "lost": lost[0], "drive_losses": died[0]}
+            "lost": lost[0], "drive_losses": died[0],
+            "control_reads": list(controls)}
 
 
 def suggest_imaging(letter, disc, settings=None):
@@ -16673,7 +18957,10 @@ def submit_salvage_encode(settings, film, disc, label, provenance=True):
     # this film's lossless is on the disk at twenty times the size it needs to
     # be, and an auto-encode's remaining films are a list somebody chose that
     # will still be there afterwards.
-    BG.submit(f"encode {label}", _tail, first=True)
+    # A 4K HDR film to the CPU lane, so the GPU stays free for the next
+    # disc's - see encode_lane. "" keeps the single line.
+    BG.submit(f"encode {label}", _tail, first=True,
+              lane=encode_lane(settings, _film))
     say("")
     ok("The lossless film is on disk and the encode has moved to the "
        "background.")
@@ -16903,6 +19190,23 @@ def salvage_from_image(settings, ns, iso, work, out_mkv, linked, folder,
         else:
             ok("  No sector of the film repeats another, so the drive did "
                "not replay its buffer anywhere in it.")
+        # THE DISC'S OWN ANSWER, after every check that can only judge
+        # whether bytes are plausible. A unit the drive replayed from
+        # elsewhere on the disc, or garbage an LG drive's "jamless play"
+        # handed over without an error, passes the sync byte, the zero test
+        # and the duplicate test alike; its hash does not. Before step 4
+        # for the same reason as the duplicate test: what it reports is the
+        # drive's, not the repair's. See content_hash_check.
+        #
+        # Wrapped, like step 4: this is a measurement, and a table that
+        # parses into something unforeseen must not cost the mux.
+        try:
+            say_content_hash(iso, content_hash_check(
+                iso, within=plan_stream_runs(plan)))
+        except Cancelled:
+            raise
+        except Exception as e:                                   # noqa: BLE001
+            warn(f"The content hash check failed: {e}")
     elif _dvd_here:
         # A DVD IS NOT A SMALL BLU-RAY, and this step is entirely about the
         # Blu-ray. Every measurement in it - broken units, run lengths, the
@@ -16998,7 +19302,6 @@ def salvage_from_image(settings, ns, iso, work, out_mkv, linked, folder,
              "sectors, so they are already in the image, and MakeMKV opens an "
              "image directly. Going straight to the titles.")
         src_folder = iso
-        used_thin = True
     try:
         need = iso.stat().st_size
     except OSError:
@@ -17007,7 +19310,7 @@ def salvage_from_image(settings, ns, iso, work, out_mkv, linked, folder,
         src_folder = thin_folder(iso, linked, keys, settings)
     if src_folder:
         used_thin = True
-    elif True:
+    else:
         warn("Falling back to a full unpack, which copies every byte of the "
              "streams.")
         if need and not check_space(folder.parent, need, "unpacked copy"):
@@ -17031,8 +19334,8 @@ def salvage_from_image(settings, ns, iso, work, out_mkv, linked, folder,
     #
     # NOT GATED ON used_thin. It was, until 7 Sep: this check was silently
     # skipped whenever thin_folder() failed and the code fell back to a
-    # full unpack (used_thin stays False on that path - see its two other
-    # assignments above), even though image_decrypts/undecryptable_runs
+    # full unpack (used_thin stays False on that path - see its other
+    # assignment above), even though image_decrypts/undecryptable_runs
     # work identically on either kind of folder. MEASURED on Harry Potter:
     # a stale read-only AACS file forced the full-unpack fallback, which
     # skipped this check entirely, and a 161-unit fatal run (the exact
@@ -17494,6 +19797,22 @@ def cmd_salvage(settings, ns):
              f"leave it alone. Nothing to do.")
         return 0
     info(f"Destination: {work}{os.sep}")
+    # ROOM FOR THE WHOLE LADDER, before a sector is read: the image is the
+    # disc's size and the film rebuilt from it nearly that again. A drive
+    # with room for the image alone imaged for an hour and then ran out at
+    # the film, full - which is where a refused rip was heading on 22 Nov
+    # (44 GB disc, 52.7 GB free on the system drive). What an earlier attempt
+    # already imaged is not needed twice.
+    _fs = int(disc.get("fs_size") or 0)
+    if _fs:
+        try:
+            _have = iso.stat().st_size
+        except OSError:
+            _have = 0
+        if not check_space(work, max(0, _fs - _have) + int(_fs * 0.9),
+                           "the salvage - an image of the disc and the film "
+                           "made from it"):
+            return 1
     if work == base and not staged:
         info(f"Using the image and folders already in {base.name}{os.sep} "
              f"from an earlier attempt rather than starting the disc again.")
@@ -17549,6 +19868,7 @@ def cmd_salvage(settings, ns):
                  ("block", read_block_sectors(settings)),
                  ("tries", 3), ("minutes", 0),
                  ("fail_minutes", grind_effort_minutes(settings)),
+                 # DRIVE-TUNED(BU40N) slow_x: SET SPEED refused in error recovery, a 2x cap ignored when accepted (Justice League 18.75 MB/s) -> is a mid-trouble cap obeyed. See DRIVE-TUNING.md.
                  ("skip_mb", 512), ("slow_x", 0.0),
                  ("skip", getattr(ns, "skip", "") or ""),
                  ("feature", getattr(ns, "feature", None)),
@@ -17598,9 +19918,26 @@ def cmd_remux(settings, ns):
         err(f"{src.name} has no BDMV folder, so there is no Blu-ray structure "
             f"here to mux.")
         return 1
-    out = Path(getattr(ns, "out", None)
-               or (src.parent / (sanitize_component(prettify_label(src.stem))
-                                 + ".mkv")))
+    if getattr(ns, "out", None):
+        out = Path(ns.out)
+    elif src.parent == src:
+        # A DRIVE ROOT IS A DISC, and a disc cannot be written to. Found in
+        # review 23 Nov: "Mux it with ffmpeg" in Rip this disc passes "D:\",
+        # whose parent is itself and whose stem is empty, so the default came
+        # out as D:\Untitled Disc.mkv - ffmpeg failed writing to the BD-ROM
+        # after the language scan, every time. The rips folder, named from
+        # the disc's own label, which is where a rip of it would have gone.
+        _vol = volume_identity(str(src)[0]) if os.name == "nt" else None
+        out = (Path(out_dir_for(settings, "bluray"))
+               / (sanitize_component(prettify_label((_vol or ("",))[0]))
+                  + ".mkv"))
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    else:
+        out = (src.parent / (sanitize_component(prettify_label(src.stem))
+                             + ".mkv"))
     # NOT THE SOURCE ITSELF. The default output is the source's stem with
     # .mkv on it, so pointing this at an .mkv - which is a plain mistake, but
     # an easy one, since every other command here takes one - names the input
@@ -17648,29 +19985,35 @@ def cmd_remux(settings, ns):
     return 0
 
 
+def _jsonl_rows(path):
+    """The JSON objects in a .jsonl file, one per line, skipping the rest.
+
+    Raises OSError as open() and reading do; the caller decides what a file
+    that cannot be read means."""
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            # A LINE THAT PARSES INTO SOMETHING THAT IS NOT A ROW. Same trap
+            # as the image sidecars: the parse failing is caught and the parse
+            # succeeding into `null` or a bare list is not, and every reader
+            # calls .get() on what comes out.
+            if isinstance(row, dict):
+                yield row
+
+
 def riplog_index():
     """[dict] - one row per rip, newest last. The file worth reading."""
     p = riplog_dir().parent / "rips.jsonl"
-    out = []
     try:
-        with open(p, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                # A LINE THAT PARSES INTO SOMETHING THAT IS NOT A ROW. Same
-                # trap as the image sidecars: the parse failing is caught and
-                # the parse succeeding into `null` or a bare list is not, and
-                # every reader below calls .get() on what comes out.
-                if isinstance(row, dict):
-                    out.append(row)
+        return list(_jsonl_rows(p))
     except OSError:
         return []
-    return out
 
 
 def riplog_events(name=None, want=None, limit=0):
@@ -17686,22 +20029,12 @@ def riplog_events(name=None, want=None, limit=0):
     out = []
     for f in files:
         try:
-            with open(f, encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        ev = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(ev, dict):
-                        continue
-                    if want and ev.get("ev") not in want:
-                        continue
-                    out.append((f.name, ev))
-                    if limit and len(out) >= limit:
-                        return out
+            for ev in _jsonl_rows(f):
+                if want and ev.get("ev") not in want:
+                    continue
+                out.append((f.name, ev))
+                if limit and len(out) >= limit:
+                    return out
         except OSError:
             continue
     return out
@@ -17802,6 +20135,16 @@ def cmd_riplog(settings, ns):
          "from every rip; --disc NAME narrows it to one.")
     return 0
 
+
+def file_arg(ns):
+    """The command's file as a Path, or None once it has said it is not one."""
+    target = Path(getattr(ns, "file", None) or "")
+    if not target.is_file():
+        err(f"{target} is not a file.")
+        return None
+    return target
+
+
 def cmd_damage(settings, ns):
     """`discripper damage` - the honest measurement, on its own.
 
@@ -17811,9 +20154,8 @@ def cmd_damage(settings, ns):
     was built for, `gaps` said 100.0000% present and this said 5,586 units
     broken in 135 runs, and the film stopped at 54 minutes.
     """
-    target = Path(getattr(ns, "file", None) or "")
-    if not target.is_file():
-        err(f"{target} is not a file.")
+    target = file_arg(ns)
+    if target is None:
         return 1
     bands = []
     for spec in getattr(ns, "band", None) or []:
@@ -18112,9 +20454,7 @@ def cmd_join(settings, ns):
     finally:
         conv.done()
     if rc != 0 or not tmp.exists():
-        for line in [ln for ln in (fout or "").splitlines()
-                     if ln.strip()][-15:]:
-            log("    ffmpeg: " + line)
+        log_ffmpeg_tail(fout)
         err("The files would not join.")
         _tidy()
         return 1
@@ -18181,9 +20521,8 @@ def cmd_join(settings, ns):
 
 def cmd_split(settings, ns):
     """Cut one file into several, as a stream copy, in a single pass."""
-    target = Path(getattr(ns, "file", None) or "")
-    if not target.is_file():
-        err(f"{target} is not a file.")
+    target = file_arg(ns)
+    if target is None:
         return 1
     ffprobe = find_tool("ffprobe", settings)
     ffmpeg = find_tool("ffmpeg", settings)
@@ -18277,19 +20616,11 @@ def cmd_split(settings, ns):
            "-max_interleave_delta", str(MUX_INTERLEAVE_US),
            "-f", "segment", "-segment_times", times,
            "-segment_start_number", "1", pattern]
-    conv = Progress(f"splitting {target.name}"[:44], settings=settings,
-                    show_header=False, use_job_total=False, cues=False)
-    conv.header()
-    try:
-        rc, fout = run(cmd, mode="stream",
-                       parser=ffmpeg_time_parser(conv, end or 1.0))
-    finally:
-        conv.done()
+    rc, fout = run_ffmpeg_with_bar(cmd, f"splitting {target.name}",
+                                   settings, end)
     made = sorted(target.parent.glob(target.stem + ".split-tmp*"))
     if rc != 0 or len(made) != len(segs):
-        for line in [ln for ln in (fout or "").splitlines()
-                     if ln.strip()][-15:]:
-            log("    ffmpeg: " + line)
+        log_ffmpeg_tail(fout)
         err(f"The split produced {len(made)} pieces where {len(segs)} were "
             f"asked for. Nothing has been named.")
         if rc == 0 and len(made) < len(segs):
@@ -18356,9 +20687,8 @@ def cmd_split(settings, ns):
 
 def cmd_tracks(settings, ns):
     """List the tracks in a file, or take some out losslessly."""
-    target = Path(getattr(ns, "file", None) or "")
-    if not target.is_file():
-        err(f"{target} is not a file.")
+    target = file_arg(ns)
+    if target is None:
         return 1
     ffprobe = find_tool("ffprobe", settings)
     if not ffprobe:
@@ -18458,8 +20788,7 @@ def cmd_tracks(settings, ns):
         info("Nothing changed.")
         return 1
     say("")
-    header(f"Taking {len(specs)} track{'' if len(specs) == 1 else 's'}"
-           f" out of {target.name}")
+    header(f"Taking {_plural(len(specs), 'track')} out of {target.name}")
     for r in rows:
         going = (r["kind"], r["n"]) in set(specs)
         say(f"  {'DROP ' if going else '     '}{r['spec']:>5}  "
@@ -18482,14 +20811,8 @@ def cmd_tracks(settings, ns):
            + drop_map_args(rows, specs)
            + ["-c", "copy", "-map_chapters", "0", "-map_metadata", "0",
               "-max_interleave_delta", str(MUX_INTERLEAVE_US), str(tmp)])
-    conv = Progress(f"writing {tmp.name}"[:44], settings=settings,
-                    show_header=False, use_job_total=False, cues=False)
-    conv.header()
-    try:
-        rc, fout = run(cmd, mode="stream",
-                       parser=ffmpeg_time_parser(conv, want_film or 1.0))
-    finally:
-        conv.done()
+    rc, fout = run_ffmpeg_with_bar(cmd, f"writing {tmp.name}", settings,
+                                   want_film)
 
     def _discard():
         try:
@@ -18498,9 +20821,7 @@ def cmd_tracks(settings, ns):
             pass
 
     if rc != 0 or not tmp.exists():
-        for line in [ln for ln in (fout or "").splitlines()
-                     if ln.strip()][-15:]:
-            log("    ffmpeg: " + line)
+        log_ffmpeg_tail(fout)
         err("The tracks would not come out.")
         _discard()
         return 1
@@ -18542,9 +20863,8 @@ def cmd_chapters(settings, ns):
     With nothing but a file it prints what is there, which is also how to find
     out that a salvaged film has none.
     """
-    target = Path(getattr(ns, "file", None) or "")
-    if not target.is_file():
-        err(f"{target} is not a file.")
+    target = file_arg(ns)
+    if target is None:
         return 1
     ffprobe = find_tool("ffprobe", settings)
     if not ffprobe:
@@ -18707,9 +21027,8 @@ def cmd_chapters(settings, ns):
 
 def cmd_gaps(settings, ns):
     """Report what is missing from a recovered stream, in film terms."""
-    target = Path(getattr(ns, "file", None) or "")
-    if not target.is_file():
-        err(f"{target} is not a file.")
+    target = file_arg(ns)
+    if target is None:
         return 1
     runtime = 0.0
     ffprobe = find_tool("ffprobe", settings)
@@ -18748,9 +21067,8 @@ def cmd_gaps(settings, ns):
 
 def cmd_bridge(settings, ns):
     """Fill runs of zeros with real aligned units so a reader can cross them."""
-    target = Path(getattr(ns, "file", None) or "")
-    if not target.is_file():
-        err(f"{target} is not a file.")
+    target = file_arg(ns)
+    if target is None:
         return 1
     # A UNIT IS A WHOLE NUMBER OF SOURCE PACKETS, AND THE CLAMP WAS NOT ENOUGH.
     #
@@ -19229,11 +21547,6 @@ SPEED_MAX_KBPS = 0xFFFF         # what "put it back" means
 # drive going? A rip that fails tells you the pair failed. These counters
 # separate them - "errors corrected with possible delays" climbing on every
 # disc is a drive; climbing on one disc is that disc.
-LOG_SENSE_PAGES = {
-    0x03: "read errors",
-    0x05: "write errors",
-    0x06: "non-medium errors",
-}
 # Read Error Counter page parameter codes, from SPC. The names are the
 # standard's, shortened.
 READ_COUNTER_PARAMS = {
@@ -19315,6 +21628,8 @@ def log_pages_parse(data):
     return [b for b in data[4:4 + min(n, len(data) - 4)]]
 
 
+# DRIVE-TUNED(BU40N) _spti.timeout: 300 s outlasts this drive's 260-265 s recovery; a timed-out command risks a bus reset -> full-budget duration through SPTI. See DRIVE-TUNING.md.
+# DRIVE-TUNED(BU40N) spti_transfer_cap: 32 sectors a pass-through command is the Windows USB stack or the bridge, not the drive -> the largest SPTI READ(12) this bridge takes. See DRIVE-TUNING.md.
 def _spti(letter, cdb, alloc=64, timeout=300, access=0xC0000000,
           data_out=None):
     """One SCSI command via pass-through. The shared plumbing.
@@ -19413,7 +21728,7 @@ def log_sense(letter, page):
     return r["data"]
 
 
-def drive_sense(letter):
+def drive_sense(letter, timeout=30):
     """What the drive itself says right now: TEST UNIT READY + autosense.
 
     Returns a short string for the log: "ready", "k/asc/ascq" in hex from
@@ -19422,7 +21737,7 @@ def drive_sense(letter):
     it is NOT asked of a drive that has just dropped the medium - the
     probe ladder in wait_for_drive covers that period instead.
     """
-    r = _spti(letter, [0x00, 0, 0, 0, 0, 0], alloc=0, timeout=30)
+    r = _spti(letter, [0x00, 0, 0, 0, 0, 0], alloc=0, timeout=timeout)
     if r["win"] != 0:
         return f"win:{r['win']}"
     if r["status"] == 0:
@@ -19508,6 +21823,114 @@ def drive_probe(letter):
     return out
 
 
+# WHICH DRIVE THIS IS, for the dead-range record - see _dead_records_of.
+#
+# IOCTL_STORAGE_QUERY_PROPERTY, StorageDeviceProperty, on a QUERY-ONLY handle
+# (no access rights). Chosen over the alternatives on cost and on what
+# survives a wedge:
+#
+#   list_drives / Win32_CDROMDrive   a PowerShell process per ask, and it
+#                                    blocks on a busy drive - see
+#                                    DRIVE_QUERY_TIMEOUT
+#   INQUIRY through _spti            needs a read/write handle, which this
+#                                    bridge refuses with no disc in
+#                                    (log_sense's docstring)
+#   this                             one ioctl, on the kind of handle that
+#                                    still opened and answered an ioctl on
+#                                    the BU40N after it dropped the medium
+#                                    (measured - see SectorReader.alive)
+#
+# Microsoft documents the descriptor's vendor, product and revision strings
+# as the device's own inquiry data, filled in by the port driver - so nothing
+# is sent to the medium. That is documented behaviour and not a measurement:
+# this was written with no drive attached.
+#
+# THE SERIAL NUMBER IS LEFT OUT ON PURPOSE. On this USBSTOR enclosure
+# (WEDGE-NOTES.md: an Initio bridge, Bulk-Only Transport) the descriptor's
+# serial is the USB device's, i.e. the bridge's, so it would change with the
+# enclosure and not with the drive - and the claim a dead range carries is
+# about the model and its firmware (see SALVAGE-VS-OTHER-TOOLS.md s.4), which
+# vendor + product + revision name exactly.
+IOCTL_STORAGE_QUERY_PROPERTY = 0x2D1400
+
+
+def storage_descriptor_identity(raw):
+    """"VENDOR PRODUCT REVISION" out of a STORAGE_DEVICE_DESCRIPTOR, or "".
+
+    The descriptor holds byte offsets to NUL-terminated ASCII strings:
+    vendor at 12, product at 16, revision at 20 (0 = absent). Drives pad
+    inquiry strings with spaces, so runs of whitespace are collapsed. No
+    product string means no identity - a vendor alone would name every drive
+    that company makes.
+    """
+    raw = bytes(raw or b"")
+    if len(raw) < 24:
+        return ""
+
+    def field(at):
+        off = int.from_bytes(raw[at:at + 4], "little")
+        if not off or off >= len(raw):
+            return ""
+        end = raw.find(b"\0", off)
+        text = raw[off:end if end >= 0 else len(raw)]
+        return " ".join(text.decode("ascii", "replace").split())
+
+    vendor, product, rev = field(12), field(16), field(20)
+    if not product:
+        return ""
+    return " ".join(x for x in (vendor, product, rev) if x)
+
+
+def drive_identity(letter):
+    """"VENDOR PRODUCT REVISION" for the drive at `letter` - e.g.
+    "HL-DT-ST BD-RE BU40N 1.03" - or "" if it cannot be asked. Never raises.
+    See IOCTL_STORAGE_QUERY_PROPERTY for why this route."""
+    letter = str(letter or "").rstrip(":").upper()
+    if not letter or os.name != "nt":
+        return ""
+    try:
+        k = ctypes.windll.kernel32
+        h = k.CreateFileW(f"{chr(92) * 2}.{chr(92)}{letter}:", 0, 3, None, 3,
+                          0, None)
+    except Exception:                                            # noqa: BLE001
+        return ""
+    if h in (-1, 0xFFFFFFFFFFFFFFFF, 0, None):
+        return ""
+    try:
+        # STORAGE_PROPERTY_QUERY: PropertyId 0 (StorageDeviceProperty),
+        # QueryType 0 (PropertyStandardQuery), one byte of parameters,
+        # padded to 12.
+        query = (ctypes.c_ulong * 3)(0, 0, 0)
+        buf = ctypes.create_string_buffer(1024)
+        got = ctypes.c_ulong(0)
+        if not k.DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY,
+                                 ctypes.byref(query), ctypes.sizeof(query),
+                                 buf, len(buf), ctypes.byref(got), None):
+            return ""
+        return storage_descriptor_identity(buf.raw[:got.value])
+    except Exception:                                            # noqa: BLE001
+        return ""
+    finally:
+        try:
+            k.CloseHandle(h)
+        except Exception:                                        # noqa: BLE001
+            pass
+
+
+def reader_identity(reader):
+    """The drive identity a reader reports, or "" - a reader with no
+    `identity` (an image, a test double) is a drive nobody can name, and
+    the dead-range rules then behave exactly as they did before drives
+    were named at all."""
+    fn = getattr(reader, "identity", None)
+    if not callable(fn):
+        return ""
+    try:
+        return " ".join(str(fn() or "").split())
+    except Exception:                                            # noqa: BLE001
+        return ""
+
+
 def report_drive_counters(letter, before=None):
     """Print the drive's read-error counters, and the change since `before`.
 
@@ -19579,7 +22002,7 @@ def set_read_speed(letter, kbps):
 def read_speed_cap(settings):
     """The ceiling the user asked for, as a multiple of 1x. 0 means no cap."""
     try:
-        return max(0.0, float(sget(settings or {}, "video.read_speed_x", 0)))
+        return max(0.0, float(sget(settings, "video.read_speed_x", 0)))
     except (TypeError, ValueError):
         return 0.0
 
@@ -19671,7 +22094,7 @@ def read_at_reduced_speed(letter, kind, multiple, fn, settings=None):
     finally:
         # The user's own ceiling, when they set one. Restoring to the maximum
         # threw video.read_speed_x away for the rest of the disc.
-        back = read_speed_cap(None if settings is None else settings)
+        back = read_speed_cap(settings)
         if set_read_speed(letter, int(base * back) if back else SPEED_MAX_KBPS):
             info(f"Drive speed restored to "
                  f"{f'{back:g}x' if back else 'the drive maximum'}.")
@@ -19928,7 +22351,7 @@ def report_makemkv_failure(out, rc, settings=None):
              "retry -> rip with video.mode = backup, which tolerates some "
              "unreadable sectors -> try another drive.")
     info(f"Full engine output is in this session's log: "
-         f"{(SCRIPT_DIR if portable_mode() else APPDATA_DIR) / 'logs'}")
+         f"{log_dir()}")
     if settings:
         alert(settings, "failure",
               shown[0][:120] if shown else f"Rip failed (exit code {rc})",
@@ -20018,9 +22441,65 @@ def ffprobe_streams(ffprobe, path):
     if rc != 0:
         return None
     try:
-        return json.loads(out)
+        probe = json.loads(out)
     except json.JSONDecodeError:
         return None
+    colour_from_first_frame(ffprobe, path, probe)
+    return probe
+
+
+# The colour fields a stream entry can be missing while its frames carry them.
+_COLOUR_FIELDS = ("color_transfer", "color_primaries", "color_space",
+                  "color_range")
+
+
+def colour_from_first_frame(ffprobe, path, probe):
+    """Fill a deep-colour picture's missing colour fields from its first frame.
+
+    THE STREAM ENTRY CAN BE SILENT WHILE THE PICTURE IS NOT. MEASURED 22 Nov
+    on a 4K HDR10 HEVC test file, made by libx265 with PQ, BT.2020, mastering
+    display and content light level in the bitstream: ffprobe's frames said
+    smpte2084 / bt2020 and carried both metadata blocks, while -show_streams
+    said color_space bt2020nc and NOTHING for transfer or primaries. is_hdr
+    reads the stream entry, so the film was SDR to it: av1_nvenc instead of
+    an encoder that keeps HDR, and color_tags filled the gaps with BT.709 -
+    a PQ picture labelled as SDR, which plays washed out and dim. Whether a
+    MakeMKV remux of an Ultra HD disc has the same gap depends on what it
+    writes into the container, and the first one had not been ripped yet.
+
+    Only a 10- or 12-bit picture missing its transfer or primaries is asked,
+    so an ordinary disc pays nothing: HDR is never 8-bit, and an 8-bit
+    picture with no tags gets the format's colour from color_tags, as before.
+    Mutates probe; never raises.
+    """
+    try:
+        v = None
+        for st in (probe or {}).get("streams", []):
+            if st.get("codec_type") == "video":
+                v = st
+                break
+        if v is None or (v.get("color_transfer") and v.get("color_primaries")):
+            return
+        if not re.search(r"(p010|p012|p016|1[026]le|1[026]be)",
+                         str(v.get("pix_fmt") or "")):
+            return
+        rc, out = run([ffprobe, "-v", "error", "-select_streams", "v:0",
+                       "-read_intervals", "%+#1", "-show_entries",
+                       "frame=" + ",".join(_COLOUR_FIELDS), "-of", "json",
+                       str(path)], mode="capture", readonly=True,
+                      keep_stderr=False)
+        if rc != 0:
+            return
+        frames = (json.loads(out) or {}).get("frames") or []
+        if not frames:
+            return
+        for key in _COLOUR_FIELDS:
+            got = str(frames[0].get(key) or "").strip()
+            if (not v.get(key) and got
+                    and got not in ("unknown", "unspecified", "reserved")):
+                v[key] = got
+    except Exception:                                            # noqa: BLE001
+        return
 
 
 # Matroska and MakeMKV both write ISO 639-2/B, which is the three-letter code
@@ -20321,12 +22800,32 @@ def pick_audio_tracks(probe, mode="all"):
     keep = set()
     by_lang = {}
     for st in auds:
+        # OUR OWN DOWNMIX IS KEPT BESIDE THE BEST, not ranked against it. In a
+        # file this app encoded it is one more English track, two channels
+        # against a 7.1 - so "best per language" dropped it, and trimming an
+        # existing encode lost the one track that plays on headphones. A fresh
+        # encode never met this: the downmix is added after the choosing.
+        if is_our_downmix(st):
+            keep.add(st.get("index"))
+            continue
         by_lang.setdefault(_lang_of(st), []).append(st)
     for lang, group in by_lang.items():
         feature = [st for st in group if not is_commentary(st)]
         pool = feature or group
         keep.add(max(pool, key=_audio_rank).get("index"))
     return keep
+
+
+# The title build_ffmpeg_encode gives the stereo track it makes. Read back by
+# is_our_downmix, so the two must not drift: one string, used by both.
+DOWNMIX_TITLE = "Stereo (downmix)"
+
+
+def is_our_downmix(st):
+    """Is this stream the stereo downmix this app made in an earlier encode?"""
+    return (str((st or {}).get("codec_type") or "") == "audio"
+            and str(((st or {}).get("tags") or {}).get("title") or "")
+            == DOWNMIX_TITLE)
 
 
 # A DTS-HD MA track is a lossless extension wrapped around an ordinary DTS
@@ -20429,8 +22928,8 @@ def build_stream_maps(probe, audio_langs, sub_langs, audio_tracks="all",
         a_want = None
     cores = redundant_core_streams(probe) if drop_cores else set()
     if cores:
-        info_once(f"Dropping {len(cores)} DTS core track"
-             f"{'s' if len(cores) != 1 else ''}: MakeMKV extracts the core of a "
+        info_once(f"Dropping {_plural(len(cores), 'DTS core track')}: "
+             f"MakeMKV extracts the core of a "
              f"DTS-HD MA track as a stream of its own, and the MA track already "
              f"contains it - the same mix twice, and on the first Blu-ray "
              f"through here that copy was 1.071 GiB.")
@@ -20444,8 +22943,7 @@ def build_stream_maps(probe, audio_langs, sub_langs, audio_tracks="all",
             # construction - the disc's own "Stereo" has been measured to be an
             # audio description track with nothing whatever to mark it as one.
             info_once(f"Keeping the best audio track per language and dropping "
-                      f"{len(dropped)} other"
-                      f"{'s' if len(dropped) != 1 else ''}: "
+                      f"{_plural(len(dropped), 'other')}: "
                       + ", ".join(
                           f"{st.get('codec_name')} {st.get('channels')}ch"
                           + (f" '{(st.get('tags') or {}).get('title')}'"
@@ -20513,7 +23011,7 @@ def _stream_says(st):
 
 
 def remux_filter_langs(ffmpeg, ffprobe, path, audio_langs, sub_langs,
-                       settings=None):
+                       settings=None, audio_tracks="all"):
     """Lossless remux keeping only requested languages. Replaces file in place.
 
     Reports what it is doing while it does it, and what it took out when it is
@@ -20525,7 +23023,10 @@ def remux_filter_langs(ffmpeg, ffprobe, path, audio_langs, sub_langs,
     probe = ffprobe_streams(ffprobe, path)
     if not probe:
         return
-    maps, changed = build_stream_maps(probe, audio_langs, sub_langs)
+    # audio_tracks is "all" for the lossless, whose job is to keep the disc;
+    # trimming a finished ENCODE to what an encode keeps passes "best".
+    maps, changed = build_stream_maps(probe, audio_langs, sub_langs,
+                                      audio_tracks=audio_tracks)
     if not changed or not maps:
         return
     kept = {int(m.split(":", 1)[1]) for m in maps if str(m).startswith("0:")}
@@ -20536,8 +23037,7 @@ def remux_filter_langs(ffmpeg, ffprobe, path, audio_langs, sub_langs,
         for st in dropped:
             by_kind.setdefault(st.get("codec_type") or "?", []).append(st)
         for kind, group in sorted(by_kind.items()):
-            info(f"Removing {len(group)} {kind} track"
-                 f"{'s' if len(group) != 1 else ''}: "
+            info(f"Removing {_plural(len(group), f'{kind} track')}: "
                  + "; ".join(_stream_says(st) for st in group[:6])
                  + (" ..." if len(group) > 6 else ""))
         # A forced track is not one of several ways to say the same thing - it
@@ -20579,7 +23079,7 @@ def remux_filter_langs(ffmpeg, ffprobe, path, audio_langs, sub_langs,
     # the first Blu-ray it was 42 seconds of nothing being drawn at all, which
     # reads as a hang - the bar above it belonged to MakeMKV and MakeMKV had
     # finished. On a UHD it will be minutes.
-    dur = media_duration(ffprobe, path)
+    dur = _probe_seconds(probe)
     prog = Progress(f"keeping the languages you asked for", settings=settings,
                     show_header=False, use_job_total=False, cues=False,
                     size_source=lambda: tmp.stat().st_size if tmp.exists()
@@ -20776,18 +23276,24 @@ def hw_warning(settings):
 
 
 def is_interlaced(ffprobe, path):
-    probe = ffprobe_streams(ffprobe, path)
-    if not probe:
+    return probe_is_interlaced(ffprobe_streams(ffprobe, path))
+
+
+def probe_is_interlaced(probe):
+    """Does the container's field order say interlaced? From a probe."""
+    st = video_stream(probe)
+    if st is None:
         return False
-    for st in probe.get("streams", []):
-        if st.get("codec_type") == "video":
-            fo = (st.get("field_order") or "progressive").lower()
-            return fo not in ("progressive", "unknown")
-    return False
+    fo = (st.get("field_order") or "progressive").lower()
+    return fo not in ("progressive", "unknown")
 
 
 def media_duration(ffprobe, path):
-    probe = ffprobe_streams(ffprobe, path)
+    return _probe_seconds(ffprobe_streams(ffprobe, path))
+
+
+def _probe_seconds(probe):
+    """The container's duration in an ffprobe_streams answer, or 0.0."""
     if probe:
         try:
             return float(probe.get("format", {}).get("duration", 0))
@@ -20796,7 +23302,7 @@ def media_duration(ffprobe, path):
     return 0.0
 
 
-def film_seconds(ffprobe, path):
+def film_seconds(ffprobe, path, dur=None):
     """How much FILM is in a file: the last video packet's timestamp.
 
     A container's own duration is the largest timestamp any stream claims,
@@ -20810,9 +23316,11 @@ def film_seconds(ffprobe, path):
 
     Falls back to the container when the video stream cannot be read, and
     prefers the SMALLER of the two: a video packet past the container's
-    own duration is not film either.
+    own duration is not film either. `dur` is the container's duration, for
+    a caller that has already probed the file.
     """
-    dur = media_duration(ffprobe, path) or 0.0
+    if dur is None:
+        dur = media_duration(ffprobe, path) or 0.0
     if not ffprobe:
         return dur
     # Seek far past any plausible film and take what video is really there.
@@ -21228,7 +23736,7 @@ def chapter_film_end(ffprobe, path):
     dur = media_duration(ffprobe, path) or 0.0
     if not ffprobe:
         return dur
-    floor = film_seconds(ffprobe, path) or 0.0
+    floor = film_seconds(ffprobe, path, dur) or 0.0
     last = 0.0
     # From five seconds below the floor to the end of the file. The floor is
     # at or after the last keyframe, so this cannot miss the final GOP.
@@ -21326,7 +23834,8 @@ def write_chapters(ffmpeg, src, chapters, out=None, settings=None,
 
     before = ffprobe_streams(ffprobe, src) or {}
     want_streams = len(before.get("streams") or ())
-    want_film = film_seconds(ffprobe, src) if ffprobe else 0.0
+    want_film = (film_seconds(ffprobe, src, _probe_seconds(before) or 0.0)
+                 if ffprobe else 0.0)
     if chapters:
         try:
             meta.write_text(chapters_ffmetadata(chapters), encoding="utf-8",
@@ -21335,22 +23844,14 @@ def write_chapters(ffmpeg, src, chapters, out=None, settings=None,
             err(f"Could not write the chapter list: {e}")
             return None
     cmd = chapters_command(ffmpeg, src, tmp, meta if chapters else None)
-    conv = Progress(f"writing {tmp.name}"[:44], settings=settings,
-                    show_header=False, use_job_total=False, cues=False)
-    conv.header()
-    try:
-        rc, fout = run(cmd, mode="stream",
-                       parser=ffmpeg_time_parser(conv, want_film or 1.0))
-    finally:
-        conv.done()
+    rc, fout = run_ffmpeg_with_bar(cmd, f"writing {tmp.name}", settings,
+                                   want_film)
     try:
         meta.unlink()
     except OSError:
         pass
     if rc != 0 or not tmp.exists():
-        for line in [ln for ln in (fout or "").splitlines()
-                     if ln.strip()][-15:]:
-            log("    ffmpeg: " + line)
+        log_ffmpeg_tail(fout)
         err("The chapters would not write.")
         _discard()
         return None
@@ -21362,7 +23863,8 @@ def write_chapters(ffmpeg, src, chapters, out=None, settings=None,
                 f"holds {want_streams}. Nothing was replaced.")
             _discard()
             return None
-        got_film = film_seconds(ffprobe, tmp) or 0.0
+        got_film = film_seconds(ffprobe, tmp,
+                                _probe_seconds(after) or 0.0) or 0.0
         if want_film and abs(got_film - want_film) > CHAPTER_LENGTH_TOLERANCE_S:
             err(f"The rewrite holds {human_time(got_film)} of film where "
                 f"{src.name} holds {human_time(want_film)}. Nothing was "
@@ -21943,6 +24445,43 @@ def hdr_encoder(enc, hdr):
         f"slower, and it is the difference between HDR working and not.")
 
 
+def encode_lane(settings, inp):
+    """CPU_LANE for an encode the CPU will do while the GPU can do others,
+    else "" - the original, single line.
+
+    The same choice build_ffmpeg_encode makes, asked in advance: the
+    hardware encoder for video.vcodec, swapped for a software one when the
+    film is HDR (see hdr_encoder). CPU_LANE only when that swap happens AND a
+    hardware encoder really works here - detect_hw's test encodes, not the
+    setting - because the point of the lane is the idle GPU. Without one
+    (no discrete GPU, or video.hw = none) every encode is the CPU's, and they
+    stay in one line: two software encodes at once only halve each other.
+    Never raises; anything it cannot work out keeps the old single line.
+    """
+    try:
+        v = dict(sget(settings, "video") or {})
+        if str(v.get("encoder_backend") or "ffmpeg").lower() != "ffmpeg":
+            return ""
+        if str(v.get("hw") or "none").lower() == "none":
+            return ""
+        ffmpeg = find_tool("ffmpeg", settings)
+        ffprobe = find_tool("ffprobe", settings)
+        if not ffmpeg or not ffprobe:
+            return ""
+        vcodec = v.get("vcodec") or "x265"
+        hw = detect_hw(ffmpeg, vcodec)
+        if hw == "none":
+            return ""
+        enc = _HW_MAP.get(hw, {}).get(vcodec, "")
+        if not enc or enc.startswith("lib"):
+            return ""
+        probe = ffprobe_streams(ffprobe, inp) or {}
+        swapped, _why = hdr_encoder(enc, is_hdr(video_stream(probe)))
+        return CPU_LANE if swapped.startswith("lib") else ""
+    except Exception:                                            # noqa: BLE001
+        return ""
+
+
 def color_tags(st, height=0):
     """(primaries, transfer, matrix, range) for this picture, stated not guessed.
 
@@ -22295,7 +24834,7 @@ def framing_for(ffmpeg, ffprobe, path, v, watch=None, tick=None):
         screen = "source"
     bars = None
     if want in ("auto", "on"):
-        raw = detect_bars(ffmpeg, path, media_duration(ffprobe, path),
+        raw = detect_bars(ffmpeg, path, _probe_seconds(probe),
                           watch=watch, tick=tick)
         bars, why = bars_worth_trimming(raw, w, h)
         if bars:
@@ -22730,7 +25269,7 @@ def feature_sector_runs(iso, map_path):
     skipped on purpose, and counting those as missing film makes every
     healthy rip look broken.
     """
-    plan_f = Path(map_path).with_suffix(".feature.json")
+    plan_f = feature_plan_path(map_path)
     if not plan_f.exists():
         return []
     try:
@@ -22780,8 +25319,11 @@ def feature_unreliable_runs(iso, map_path, feat=None):
 
     MEASURED, Harry Potter, 8 Sep: the map said 0 sectors of film missing and
     41:22-42:04 still broke up on 535 KB of exactly this.
+
+    And units whose bytes fail the disc's own content hash table, which the
+    content hash check keeps in <name>.cht.json - see load_reask_sectors.
     """
-    runs = merge_runs(load_undec_sectors(iso))
+    runs = load_reask_sectors(iso)
     if not runs:
         return []
     if feat is None:
@@ -22934,6 +25476,7 @@ def retryable_salvages(out_base):
 # for 0.4 seconds of film, on a run that finished with film_lost = 0.0 either
 # way. A phase whose passes differ in cost by a factor of five cannot be
 # governed by counting them.
+# DRIVE-TUNED(BU40N) SALVAGE_EFFORT: 97% of backtrack time returned nothing, all of it inside 127 s; re-read pass 2 at 0.28 units/s -> film recovered per re-ask second on this drive. See DRIVE-TUNING.md.
 SALVAGE_EFFORT = {
     "quick": (60.0, "quick", 1, 6.0,
               "one look at each fabricated band, four minutes at each bad "
@@ -22987,7 +25530,7 @@ def grind_effort_minutes(settings):
     its shipped default; a value somebody actually chose wins. Same rule as
     backtrack_min_seconds over repair_effort.
     """
-    _set = str(sget(settings or {}, "video.grind_effort", "normal")
+    _set = str(sget(settings, "video.grind_effort", "normal")
                or "normal").lower()
     if _set == str(sget(DEFAULTS, "video.grind_effort", "normal")).lower():
         _set = salvage_effort(settings)[2]
@@ -23074,9 +25617,9 @@ def retry_and_rebuild(settings, ns, iso, map_path, rebuild=True,
         ns.reread_undec = True
         info(f"{runs_sectors(unreliable) * SectorReader.SECTOR / 1e6:.2f} MB "
              f"of this film is in the image and is not the film - units the "
-             f"drive replayed, or a copy the repair wrote over a hole. Asking "
-             f"for those as well; the map calls them read, so nothing else "
-             f"would.")
+             f"drive replayed, a copy the repair wrote over a hole, or units "
+             f"that fail the disc's content hash table. Asking for those as "
+             f"well; the map calls them read, so nothing else would.")
     was_wrong = runs_digest(iso, unreliable)
     rc = cmd_image(settings, ns)
     for _again in range(max(0, int(max_passes) - 1)):
@@ -23109,7 +25652,10 @@ def retry_and_rebuild(settings, ns, iso, map_path, rebuild=True,
         got += fixed_bytes
         # Off the list, or the retry page reports this film as missing for
         # ever - the map cannot clear it, because the map never had it.
+        # BOTH LISTS: the rebuild below re-checks the hashes and rewrites
+        # .cht.json properly, but without a rebuild this is all there is.
         undec_forget(iso, now_right)
+        cht_forget(iso, now_right)
     say("")
     # WHAT IS STILL MISSING, BEFORE ANY CLAIM ABOUT WHAT CAME BACK. "Recovered
     # 51.3 MB" was the last line of the run that left the gap in, and it was
@@ -23169,7 +25715,7 @@ def retry_and_rebuild(settings, ns, iso, map_path, rebuild=True,
     # DVD's salvage never writes one, while salvage_an_existing_image calls
     # its input a Blu-ray by construction. No plan, and remux is still the
     # honest route.
-    if Path(map_path).with_suffix(".feature.json").exists():
+    if feature_plan_path(map_path).exists():
         r2 = salvage_an_existing_image(settings, _Args(), str(iso))
     else:
         r2 = cmd_remux(settings, _Args(source=str(iso), out=None,
@@ -23236,8 +25782,7 @@ def retries_path(iso):
 def retry_ledger_load(iso):
     """Past attempts on this image, oldest first, or [] if there is none."""
     try:
-        raw = json.loads(retries_path(iso).read_text(encoding="utf-8"))
-        return list(raw.get("attempts") or [])
+        return list(read_json_object(retries_path(iso)).get("attempts") or [])
     except (OSError, ValueError, AttributeError, TypeError):
         return []
 
@@ -23265,6 +25810,7 @@ def retry_ledger_append(iso, entry):
 # exists would silently do nothing on every call, which is worse than not
 # offering it - so this list is direction and rest only until Phase 3
 # extends the reread mechanism to the sweep.
+# DRIVE-TUNED(BU40N) RETRY_STRATEGIES: rests from this drive's 5 s idle recovery and the 5 Sep retry sweep on Puss In Boots -> measurements/retry_strategy_sweep.py on this drive. See DRIVE-TUNING.md.
 RETRY_STRATEGIES = (
     {"direction": "alternate", "rest_s": 5.0},
     {"direction": "alternate", "rest_s": 30.0},
@@ -23313,6 +25859,7 @@ def _map_meta(map_path):
     return ""
 
 
+# DRIVE-TUNED(BU40N) reread_bad_ground: one cluster in recovered 31.3% vs 3.6% at the boundary (Puss In Boots, n<100 a bucket) -> measurements/retry_strategy_sweep.py on this drive. See DRIVE-TUNING.md.
 def reread_bad_ground(reader, image_path, map_path, offset_clusters=1,
                       band_clusters=2, direction="forward", cluster=32,
                       quiet=False):
@@ -23925,16 +26472,8 @@ def crf_search(settings, inp, v, plan=None, klass="sd"):
     # binary-search probes. Six rounds of samples at most, so the total is
     # exact enough to fill a bar honestly.
     steps = len(points) * 7
-    _step = [0]
     bg_stage("searching for the quality of", inp.stem)
-    prog = Progress(f"quality search {inp.name}"[:40], settings=settings,
-                    use_job_total=False, cues=False)
-    prog.header()
-
-    def bump(label):
-        _step[0] += 1
-        prog.update(min(1.0, _step[0] / float(max(1, steps))), label=label)
-
+    prog, bump = probe_progress(f"quality search {inp.name}", settings, steps)
     try:
         refs = []
         for i, at in enumerate(points):
@@ -24031,9 +26570,6 @@ def crf_search(settings, inp, v, plan=None, klass="sd"):
 
 _IDET_REPEAT_RX = re.compile(
     r"Repeated Fields:\s*Neither:\s*(\d+)\s*Top:\s*(\d+)\s*Bottom:\s*(\d+)")
-_IDET_MULTI_RX = re.compile(
-    r"Multi frame detection:\s*TFF:\s*(\d+)\s*BFF:\s*(\d+)\s*"
-    r"Progressive:\s*(\d+)")
 _CADENCE_CACHE = {}
 
 # Decoded small before hashing, so the cost does not scale with the source.
@@ -24138,10 +26674,12 @@ def field_cadence(ffmpeg, ffprobe, path, samples=3, seconds=4):
         key = (str(path), 0, 0)
     if key in _CADENCE_CACHE:
         return _CADENCE_CACHE[key]
-    dur = media_duration(ffprobe, path) if ffprobe else 0.0
+    # One probe for the length here and the field order further down.
+    probe = ffprobe_streams(ffprobe, path) if ffprobe else None
+    dur = _probe_seconds(probe)
     fps = declared_rate(ffprobe, path, dur * 0.4 if dur > 120 else 0.0)
     points = _sample_points(dur, samples, seconds) if dur > 0 else [0.0]
-    rep = neither = inter = prog = 0
+    rep = neither = 0
     for at in points:
         rc, out = run([ffmpeg, "-hide_banner", "-nostdin", "-ss", f"{at:.2f}",
                        "-t", str(int(seconds)), "-i", str(path), "-vf", "idet",
@@ -24155,11 +26693,6 @@ def field_cadence(ffmpeg, ffprobe, path, samples=3, seconds=4):
             a, b, c = hits[-1]
             neither += int(a)
             rep += int(b) + int(c)
-        hits = _IDET_MULTI_RX.findall(out or "")
-        if hits:
-            a, b, c = hits[-1]
-            inter += int(a) + int(b)
-            prog += int(c)
     total = rep + neither
     answer = "progressive"
     dup = ""
@@ -24172,7 +26705,7 @@ def field_cadence(ffmpeg, ffprobe, path, samples=3, seconds=4):
         if rep / total >= 0.12:
             answer = ("soft" if fps and abs(fps - 24000 / 1001) < 0.5
                       else "hard")
-        elif is_interlaced(ffprobe, path):
+        elif probe_is_interlaced(probe):
             # Interlaced-or-not stays the container's field order, as it always
             # was. idet's interlace detection is not safe to act on: on a
             # synthetic test pattern it called plainly progressive frames
@@ -24272,6 +26805,17 @@ OPUS_LAYOUTS = "mono|stereo|3.0|quad|5.0|5.1|6.1|7.1"
 AUDIO_SAME_MARGIN_DB = 6.0
 
 
+def audio_codec(v):
+    """video.acodec, lower-cased - the SHIPPED default when it is unset.
+
+    Three readers each had their own fallback, "copy", which was the shipped
+    default until 23 Nov and is not any more. A settings dict that omits the
+    key must get what DEFAULTS says, not what DEFAULTS used to say.
+    """
+    return str((v or {}).get("acodec")
+               or DEFAULTS["video"]["acodec"]).lower()
+
+
 def opus_bitrate(channels, stereo_kbps):
     """What to spend on a track with this many channels.
 
@@ -24285,10 +26829,10 @@ def opus_bitrate(channels, stereo_kbps):
     return min(64 * ch, 448)
 
 
-def audio_ordinals(probe, maps):
-    """How many audio streams `maps` selects, in output order."""
+def mapped_audio(probe, maps):
+    """(source index, stream) for each audio stream `maps` selects, in output
+    order."""
     by_index = {st.get("index"): st for st in (probe or {}).get("streams", [])}
-    n = 0
     for i, tok in enumerate(maps):
         if tok != "-map" or i + 1 >= len(maps):
             continue
@@ -24298,11 +26842,15 @@ def audio_ordinals(probe, maps):
             continue
         st = by_index.get(idx)
         if st and st.get("codec_type") == "audio":
-            n += 1
-    return n
+            yield idx, st
 
 
-def _astats_rms(ffmpeg, args, work=None):
+def audio_ordinals(probe, maps):
+    """How many audio streams `maps` selects, in output order."""
+    return sum(1 for _ in mapped_audio(probe, maps))
+
+
+def _astats_rms(ffmpeg, args):
     """Overall RMS in dB from an ffmpeg filter chain, or None."""
     rc, out = run([ffmpeg, "-hide_banner", "-nostdin"] + list(args)
                   + ["-f", "null", "-"], mode="capture", ignore_rc=True,
@@ -24555,6 +27103,30 @@ def warn_odd_audio_tracks(ffmpeg, ffprobe, path, seconds=15.0):
     return odd
 
 
+# Decoders heavy enough that sharing an ffmpeg with the other tracks kills
+# them. MEASURED on Project Hail Mary (TrueHD 7.1 Atmos + six AC-3), one
+# ffmpeg, the audio pass alone: the TrueHD-derived tracks stopped at 352.5 s,
+# 367.4 s and 446.0 s on three runs - a different place every time, exit 0,
+# no warning - while every AC-3-derived track ran the full 9391.8 s. The SAME
+# track decoded on its own ran the full length twice. So it is not the data
+# and not the duplicate map (removing it did not help); it is this decoder
+# sharing a process, and the more tracks share it the sooner it dies.
+HEAVY_AUDIO = {"truehd", "mlp", "flac", "alac"}
+
+
+def heavy_audio_stream(st):
+    """Is this source stream one of the expensive lossless decoders?"""
+    name = str(st.get("codec_name") or "").lower()
+    if name in HEAVY_AUDIO or name.startswith("pcm_"):
+        return True
+    # DTS covers both the lossy core and the lossless MA extension under one
+    # codec_name; only the lossless one is expensive.
+    if name == "dts":
+        prof = str(st.get("profile") or "").upper()
+        return "MA" in prof or "HD" in prof
+    return False
+
+
 def stereo_downmix_map(probe, maps):
     """(extra -map args, output audio ordinal, source index), or (None, ...).
 
@@ -24587,18 +27159,8 @@ def stereo_downmix_map(probe, maps):
     Nothing is added when the widest track is already stereo or narrower -
     there is nothing to downmix and no problem to solve.
     """
-    by_index = {st.get("index"): st for st in (probe or {}).get("streams", [])}
     best, best_ch = None, 0
-    for i, tok in enumerate(maps):
-        if tok != "-map" or i + 1 >= len(maps):
-            continue
-        try:
-            idx = int(str(maps[i + 1]).split(":")[-1])
-        except ValueError:
-            continue
-        st = by_index.get(idx)
-        if not st or st.get("codec_type") != "audio":
-            continue
+    for idx, st in mapped_audio(probe, maps):
         ch = int(st.get("channels") or 0)
         if ch > best_ch:
             best, best_ch = idx, ch
@@ -24671,17 +27233,7 @@ def opus_surround_is_risky(probe, maps):
     six-channel kind. Fitted to one machine's chain, and it changes only which
     track LEADS - never which tracks exist - so being wrong costs one keypress.
     """
-    by_index = {st.get("index"): st for st in (probe or {}).get("streams", [])}
-    for i, tok in enumerate(maps or ()):
-        if tok != "-map" or i + 1 >= len(maps):
-            continue
-        try:
-            idx = int(str(maps[i + 1]).split(":")[-1])
-        except ValueError:
-            continue
-        st = by_index.get(idx)
-        if not st or st.get("codec_type") != "audio":
-            continue
+    for _idx, st in mapped_audio(probe, maps or ()):
         return int(st.get("channels") or 2) == 6
     return False
 
@@ -24708,18 +27260,8 @@ def extra_surround_map(probe, maps):
     Returns (None, None, None) when the primary audio is not surround, since
     there is then nothing a second surround track would add.
     """
-    by_index = {st.get("index"): st for st in (probe or {}).get("streams", [])}
     src, out_n = None, 0
-    for i, tok in enumerate(maps):
-        if tok != "-map" or i + 1 >= len(maps):
-            continue
-        try:
-            idx = int(str(maps[i + 1]).split(":")[-1])
-        except ValueError:
-            continue
-        st = by_index.get(idx)
-        if not st or st.get("codec_type") != "audio":
-            continue
+    for idx, st in mapped_audio(probe, maps):
         if src is None:
             src = (idx, int(st.get("channels") or 2))
         out_n += 1
@@ -24729,9 +27271,6 @@ def extra_surround_map(probe, maps):
 
 
 def opus_args(probe, maps, stereo_kbps, downmix_at=None, skip=()):
-    """`skip` holds output audio ordinals that are NOT libopus - see
-    extra_surround_map. Without it, -mapping_family would be handed to an
-    encoder that has never heard of it."""
     """-c:a libopus, with the layout fixed and a bitrate per track.
 
     The output stream ordinal is what -b:a:N counts, so the kept streams are
@@ -24759,6 +27298,10 @@ def opus_args(probe, maps, stereo_kbps, downmix_at=None, skip=()):
     Set explicitly per stream now: 0 for mono and stereo, 1 for anything
     wider. Every surround track encoded before this is affected and worth
     doing again.
+
+    `skip` holds output audio ordinals that are NOT libopus - see
+    extra_surround_map. Without it, -mapping_family would be handed to an
+    encoder that has never heard of it.
     """
     # PER-STREAM FILTERS, NOT A GLOBAL -af.
     #
@@ -24771,19 +27314,8 @@ def opus_args(probe, maps, stereo_kbps, downmix_at=None, skip=()):
     #
     # One filter per stream, set below, so nothing overrides anything.
     args = ["-c:a", "libopus"]
-    by_index = {st.get("index"): st for st in (probe or {}).get("streams", [])}
     out_n = 0
-    for i, tok in enumerate(maps):
-        if tok != "-map" or i + 1 >= len(maps):
-            continue
-        spec = maps[i + 1]
-        try:
-            idx = int(str(spec).split(":")[-1])
-        except ValueError:
-            continue
-        st = by_index.get(idx)
-        if not st or st.get("codec_type") != "audio":
-            continue
+    for _idx, st in mapped_audio(probe, maps):
         if out_n in set(skip or ()):
             out_n += 1
             continue
@@ -24827,6 +27359,47 @@ def encodes_any_audio(cmd):
         if i + 1 < len(cmd) and cmd[i + 1].lower() not in ("copy", "none"):
             return True
     return False
+
+
+def audio_pass_shape(whole, light=None, heavy=None):
+    """How encode_prepare runs the audio: "split", "one" or "none".
+
+    whole is the only="audio" command; light and heavy are the only=
+    "audio_light" / "audio_heavy" halves, or None when the file has no heavy
+    track and nobody built them.
+
+        "split"  two audio passes, the lossless track's on its own
+        "one"    one audio pass beside the video pass
+        "none"   no audio pass: the audio is a pure copy and rides in the
+                 video pass, where a copy has never lost anything
+
+    SPLIT WHENEVER BOTH HALVES CARRY TRACKS AND THE HEAVY ONE ENCODES, the
+    rule as it always was. With acodec = copy that is the lossless track and
+    the stereo downmix made from it in one pass - measured to run the whole
+    film (see TheLosslessTrackEncodesAlone) - and the other languages as a
+    pure copy in the other. Folding those copies in with the heavy decoder
+    would save a pass over the file, and is a shape nobody has measured.
+
+    THE BUG WAS THE QUESTION AFTERWARDS. MEASURED 22 Nov, Age of Ultron and
+    Infinity War, both DTS-HD MA 7.1 plus AC-3s with acodec = copy. The split
+    was taken, the copy-only light half became THE audio command, and the old
+    check asked only it whether it encoded anything. It did not, so the audio
+    fell back into the video pass: one ffmpeg with av1_nvenc and the
+    downmix's libopus - the 30 Aug shape. Ultron's downmix stopped at 12:22
+    of 2:21:18 and Infinity War's ffmpeg reached 17.7 GB before it was
+    killed; Ultimatum and Identity followed at 37:50 and 37:59. "none" is now
+    answered only when no command encodes anything.
+    """
+    if (light is not None and heavy is not None
+            and "-map" in light and "-map" in heavy
+            and encodes_any_audio(heavy)):
+        return "split"
+    if any("-map" in c and encodes_any_audio(c)
+           for c in (whole, light, heavy) if c is not None):
+        # light or heavy can only be the one that encodes when whole is too:
+        # whole carries every track either half does.
+        return "one"
+    return "none"
 
 
 def build_ffmpeg_encode(ffmpeg, ffprobe, inp, outp, v, plan=None,
@@ -24908,10 +27481,13 @@ def build_ffmpeg_encode(ffmpeg, ffprobe, inp, outp, v, plan=None,
             keep.append(maps[i])
             i += 1
         maps = keep
-    if only in ("video", "audio"):
+    if only in ("video", "audio", "audio_heavy", "audio_light"):
         # KEEP ONLY THIS HALF'S MAPS. The per-stream options below are counted
         # against output ordinals WITHIN a codec type (-b:a:0 is the first
         # AUDIO stream), so dropping the other type does not renumber them.
+        # The heavy/light split renumbers on purpose: each pass is its own
+        # ffmpeg, so each counts its own outputs from zero, and the -b:a:N
+        # that follow are generated from the filtered list below.
         _keep = {"video"} if only == "video" else {"audio"}
         _kind = {int(st["index"]): st.get("codec_type")
                  for st in (probe.get("streams") or [])
@@ -24927,10 +27503,42 @@ def build_ffmpeg_encode(ffmpeg, ffprobe, inp, outp, v, plan=None,
             _out.append(maps[i])
             i += 1
         maps = _out
+    # THE HEAVY/LIGHT SPLIT. See HEAVY_AUDIO: one expensive decoder sharing an
+    # ffmpeg with six cheap ones dies partway through, silently. Each side is
+    # encoded by its own process and the two are muxed together afterwards.
+    _dmx_src = None
+    if only in ("audio_heavy", "audio_light"):
+        _by_idx = {int(st["index"]): st
+                   for st in (probe.get("streams") or [])
+                   if st.get("index") is not None}
+        # WHICH SIDE THE DOWNMIX BELONGS TO, decided before the maps are cut:
+        # it is made from one of these source streams, so it has to travel
+        # with whichever pass still carries that stream. Asked of the full
+        # audio map list, because after the cut the answer would differ per
+        # side and both sides would grow one.
+        if v.get("stereo_downmix", True):
+            _, _, _dmx_src = stereo_downmix_map(probe, maps)
+        _want = (only == "audio_heavy")
+        _out, i = [], 0
+        while i < len(maps):
+            if (maps[i] == "-map" and i + 1 < len(maps)
+                    and str(maps[i + 1]).startswith("0:")):
+                _tail = str(maps[i + 1]).split(":", 1)[1]
+                if _tail.isdigit():
+                    _st = _by_idx.get(int(_tail)) or {}
+                    if heavy_audio_stream(_st) is not _want:
+                        i += 2
+                        continue
+            _out.append(maps[i])
+            i += 1
+        maps = _out
     # OUR OWN STEREO TRACK, added last so it does not disturb the ordinals
     # every -b:a:N and -mapping_family:a:N above is counted against.
     dmx_at = None
-    if maps and v.get("stereo_downmix", True):
+    _dmx_ok = (only not in ("audio_heavy", "audio_light")
+               or (_dmx_src is not None
+                   and any(str(m) == f"0:{_dmx_src}" for m in maps)))
+    if maps and v.get("stereo_downmix", True) and _dmx_ok:
         extra, dmx_at, src_idx = stereo_downmix_map(probe, maps)
         if extra:
             maps = list(maps) + extra
@@ -24945,8 +27553,9 @@ def build_ffmpeg_encode(ffmpeg, ffprobe, inp, outp, v, plan=None,
     # do not move. See extra_surround_map.
     extra_kind = str(v.get("extra_surround") or "off").lower()
     extra_at = None
-    if (only != "video" and maps and extra_kind in ("eac3", "ac3")
-            and str(v.get("acodec") or "copy").lower() != "copy"):
+    if (only not in ("video", "audio_heavy") and maps
+            and extra_kind in ("eac3", "ac3")
+            and audio_codec(v) != "copy"):
         _ex, extra_at, _src = extra_surround_map(probe, maps)
         if _ex:
             maps = list(maps) + _ex
@@ -24975,7 +27584,17 @@ def build_ffmpeg_encode(ffmpeg, ffprobe, inp, outp, v, plan=None,
     # on a track that does not exist, and the run reported "1 failed" over a
     # sound encode it left sitting on disk. Emitting no map is what lets that
     # guard work as written.
-    if not maps and only in ("video", "audio"):
+    #
+    # AND THE TWO HALVES OF THE AUDIO, which arrived on 28 Sep without being
+    # added here. FOUND 10 Oct on a test film with a TrueHD track and an AC-3
+    # the best-per-language rule dropped: the "other tracks" pass had nothing
+    # to map, got `-map 0:v -map 0:a` instead, and encoded the TrueHD a second
+    # time - four audio tracks where there should be two, the duplicate a
+    # 384 kb/s 5.1 Opus that is about half a gigabyte on a three-hour film.
+    # A disc whose audio is all lossless was hit the same way. With no map,
+    # encode_prepare's "only split if both sides carry tracks" works as
+    # written and the film takes the single audio pass.
+    if not maps and only in ("video", "audio", "audio_heavy", "audio_light"):
         pass
     else:
         cmd += maps if maps else (["-map", "0"] if not drop_subs
@@ -24993,7 +27612,7 @@ def build_ffmpeg_encode(ffmpeg, ffprobe, inp, outp, v, plan=None,
         # stream, so this one output is forced to stereo and the others keep
         # the layout normalisation they need.
         cmd += [f"-filter:a:{dmx_at}", "aformat=channel_layouts=stereo",
-                f"-metadata:s:a:{dmx_at}", "title=Stereo (downmix)",
+                f"-metadata:s:a:{dmx_at}", f"title={DOWNMIX_TITLE}",
                 f"-disposition:a:{dmx_at}", "0"]
     cmd += ["-map_chapters", "0", "-map_metadata", "0"]
     # Wait for every stream before writing, however long that takes.
@@ -25303,7 +27922,7 @@ def build_ffmpeg_encode(ffmpeg, ffprobe, inp, outp, v, plan=None,
                          "so a player turns it on by itself.")
     if only == "video":
         cmd += ["-an", "-sn"]
-    elif only == "audio":
+    elif only in ("audio", "audio_heavy", "audio_light"):
         cmd += ["-vn", "-sn"]
     if v.get("ffmpeg_args"):
         cmd += extra_args_list(v["ffmpeg_args"], "video.ffmpeg_args")
@@ -25341,6 +27960,36 @@ def subtitle_maps_for(ffprobe, inp, v):
     return picked, probe
 
 
+# THE FLAGS A STREAM COPY CARRIES, AND NOTHING ffmpeg ADDS. MEASURED 23 Nov
+# on Project Hail Mary's own lossless: ffmpeg's command line copies each
+# input stream's disposition, then - when an output has two or more streams
+# of a type and none is flagged default - flags the FIRST one default. For
+# subtitles that is a player turning full English subtitles on for the whole
+# film, which is the failure the forced-flag code in build_ffmpeg_encode was
+# written to prevent. Five of today's thirteen encodes carried it: every one
+# whose subtitle merge carried two or more full tracks. The films that did not
+# were the ones whose merge set a forced flag, because ANY -disposition option
+# switches the inference off for the whole output, and every stream not named
+# keeps its copied flags. So a copy pass restates one stream's own flags and
+# ffmpeg adds nothing. The muxer's own default_mode was already passthrough;
+# this is the command line, not the muxer.
+DISPOSITION_FLAGS = ("default", "dub", "original", "comment", "lyrics",
+                     "karaoke", "forced", "hearing_impaired",
+                     "visual_impaired", "clean_effects", "captions",
+                     "descriptions", "dependent", "still_image")
+
+
+def keep_dispositions(first_stream=None):
+    """["-disposition:0", <stream 0's own flags>] - see DISPOSITION_FLAGS.
+
+    `first_stream` is the probe entry of the output's first stream; None
+    restates "0", which is what every video stream this app writes carries.
+    """
+    disp = (first_stream or {}).get("disposition") or {}
+    flags = "+".join(k for k in DISPOSITION_FLAGS if disp.get(k)) or "0"
+    return ["-disposition:0", flags]
+
+
 def add_subtitles(ffmpeg, ffprobe, encoded, source, v, settings=None,
                   prog=None, total_s=0.0):
     """Copy the subtitle tracks from `source` onto `encoded`. True on success.
@@ -25370,8 +28019,9 @@ def add_subtitles(ffmpeg, ffprobe, encoded, source, v, settings=None,
         forced = forced_subtitle_streams(probe, counts)
     except Exception:                                            # noqa: BLE001
         forced = set()
-    before = len([st for st in (ffprobe_streams(ffprobe, encoded)
-                                or {"streams": []}).get("streams") or []
+    _enc_streams = (ffprobe_streams(ffprobe, encoded)
+                    or {"streams": []}).get("streams") or []
+    before = len([st for st in _enc_streams
                   if st.get("codec_type") == "subtitle"])
     tmp = note_scratch(
         encoded.with_name(encoded.stem + ".subs-tmp" + encoded.suffix),
@@ -25382,6 +28032,9 @@ def add_subtitles(ffmpeg, ffprobe, encoded, source, v, settings=None,
         cmd += ["-map", f"1:{idx}"]
     cmd += ["-map_chapters", "0", "-map_metadata", "0",
             "-c", "copy", "-max_interleave_delta", "0"]
+    # No subtitle turned on by ffmpeg itself - see DISPOSITION_FLAGS. Stream
+    # 0 of the output is stream 0 of `encoded` (-map 0 comes first).
+    cmd += keep_dispositions(_enc_streams[0] if _enc_streams else None)
     # `before` already counted these, above.
     for pos, idx in enumerate(picked):
         if idx in forced:
@@ -25427,7 +28080,12 @@ def add_subtitles(ffmpeg, ffprobe, encoded, source, v, settings=None,
 
 
 def add_audio(ffmpeg, encoded, audio, prog=None, total_s=0.0):
-    """Mux an audio-only file into a video-only encode. Stream copy; no encoder.
+    """Mux audio-only file(s) into a video-only encode. Stream copy; no encoder.
+
+    `audio` is one path or several. Several because an expensive lossless
+    decoder cannot share an ffmpeg with the cheap ones (see HEAVY_AUDIO), so
+    the audio arrives as two files that are joined here in one pass - joining
+    them one at a time would rewrite the whole video once per file.
 
     Returns True if `encoded` now holds both.
 
@@ -25441,18 +28099,28 @@ def add_audio(ffmpeg, encoded, audio, prog=None, total_s=0.0):
     Writes beside the target and replaces it only on success, so a failure
     leaves the finished video where it is rather than half-overwriting it.
     """
-    encoded, audio = Path(encoded), Path(audio)
+    encoded = Path(encoded)
+    tracks = [Path(a) for a in
+              (audio if isinstance(audio, (list, tuple)) else [audio])]
+    tracks = [a for a in tracks if a.exists()]
+    if not tracks:
+        return False
     tmp = note_scratch(
         encoded.with_name(encoded.stem + ".audio-mux" + encoded.suffix),
         "a half-written audio mux")
-    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y",
-           "-i", str(encoded), "-i", str(audio),
-           "-map", "0:v", "-map", "1:a",
-           "-map_chapters", "0", "-map_metadata", "0",
-           "-c", "copy",
-           # Unlimited is free here: no encoder is running, so there is
-           # nothing that can be starved by waiting.
-           "-max_interleave_delta", "0", str(tmp)]
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(encoded)]
+    for a in tracks:
+        cmd += ["-i", str(a)]
+    cmd += ["-map", "0:v"]
+    # IN THE ORDER GIVEN, so the heavy pass's tracks stay first and a player
+    # still picks the film's main track rather than a dub.
+    for n in range(1, len(tracks) + 1):
+        cmd += ["-map", f"{n}:a"]
+    cmd += ["-map_chapters", "0", "-map_metadata", "0",
+            "-c", "copy",
+            # Unlimited is free here: no encoder is running, so there is
+            # nothing that can be starved by waiting.
+            "-max_interleave_delta", "0", str(tmp)]
     if prog is not None and total_s > 0:
         rc, _ = run(cmd, mode="stream",
                     parser=ffmpeg_time_parser(prog, float(total_s)),
@@ -25476,7 +28144,7 @@ def add_audio(ffmpeg, encoded, audio, prog=None, total_s=0.0):
     return True
 
 
-def wants_second_pass(v, probe):
+def wants_second_pass(v, probe, sep_audio=False):
     """Should the subtitles be carried in a second pass? (bool, why)
 
     'auto' means yes when there are subtitles to carry AND the audio is being
@@ -25485,17 +28153,32 @@ def wants_second_pass(v, probe):
     running audio encoder whose output gets dropped. With the audio copied
     there is no encoder to starve, and with no subtitles there is nothing
     sparse to wait for.
+
+    AND ALWAYS WHEN THE AUDIO HAS A PASS OF ITS OWN (sep_audio), whatever the
+    setting says. That pass makes the main one only="video" - `-an -sn` - and
+    add_audio maps the video and the audio and nothing else, so without this
+    pass the subtitles are in no command at all.
+
+    FOUND 22 Nov: The Bourne Supremacy's lossless has an English PGS track of
+    1,898 captions and its [AV1] has no subtitle track, and The Avengers'
+    likewise. acodec = copy answered "no second pass" here, while the stereo
+    downmix - an encoder - had given the audio its own pass, so every encode
+    with a downmix and copied audio has shipped without subtitles. Nothing
+    complained: encode_is_sound checks the video, the audio and the lengths.
     """
     mode = str(v.get("subs_second_pass") or "auto").lower()
     subs = [st for st in ((probe or {}).get("streams") or [])
             if st.get("codec_type") == "subtitle"]
-    if mode == "off":
-        return False, ""
     if not subs:
+        return False, ""
+    if sep_audio:
+        return True, (f"{len(subs)} subtitle track(s), and the audio has a "
+                      f"pass of its own, so the video pass carries none")
+    if mode == "off":
         return False, ""
     if mode == "on":
         return True, "video.subs_second_pass is on"
-    if str(v.get("acodec") or "copy").lower() == "copy":
+    if audio_codec(v) == "copy":
         return False, ""
     return True, (f"{len(subs)} subtitle track(s) and the audio is being "
                   f"re-encoded")
@@ -25609,6 +28292,24 @@ def ffmpeg_time_parser(prog, total_s, watch=None, total_frames=0, seen=None):
         else:
             watch.activity(line)
     return parse
+
+
+def run_ffmpeg_with_bar(cmd, label, settings, total_s):
+    """(rc, output) of a stream-copy ffmpeg run under its own bar."""
+    conv = Progress(label[:44], settings=settings, show_header=False,
+                    use_job_total=False, cues=False)
+    conv.header()
+    try:
+        return run(cmd, mode="stream",
+                   parser=ffmpeg_time_parser(conv, total_s or 1.0))
+    finally:
+        conv.done()
+
+
+def log_ffmpeg_tail(out, n=15):
+    """The last `n` non-blank lines of ffmpeg's output, into the log."""
+    for line in [ln for ln in (out or "").splitlines() if ln.strip()][-n:]:
+        log("    ffmpeg: " + line)
 
 
 def _declared_fps(stream):
@@ -25752,9 +28453,13 @@ def reinterleave(ffmpeg, path, prog=None, total_s=0.0):
         return False
     tmp = note_scratch(path.with_name(path.stem + ".reinterleave.mkv"),
                        "a half-written re-interleave")
+    # A re-interleave changes packet order and nothing else, so no flag
+    # ffmpeg would add either - see DISPOSITION_FLAGS. No probe here; stream
+    # 0 is the film's video, which carries no flags in anything this writes.
     _cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(path),
             "-map", "0", "-c", "copy", "-map_chapters", "0",
-            "-map_metadata", "0", "-max_interleave_delta", "0", str(tmp)]
+            "-map_metadata", "0", *keep_dispositions(),
+            "-max_interleave_delta", "0", str(tmp)]
     # A FULL REWRITE OF THE FILE. Driven from ffmpeg's own stats when the
     # caller supplies a bar, because this used to sit at 50% for the whole of
     # it and a bar that does not move is read as a hang.
@@ -25813,9 +28518,25 @@ def encode_already_there(outp):
     """
     outp = Path(outp)
     try:
-        return outp.stat().st_size >= ENCODE_STUB_BYTES
+        if outp.stat().st_size < ENCODE_STUB_BYTES:
+            return False
     except OSError:
         return False
+    # AN INTERRUPTED ENCODE LEAVES ITS SCRATCH BESIDE IT. REPORTED 23 Nov:
+    # the window was stopped during Project Hail Mary's video pass, and the
+    # relaunch skipped the film as "already there" over 99 MB of a 2:36:31
+    # film. "encode_file removes those itself" is true only while encode_file
+    # is alive to do it. A finished encode deletes its .audio-tmp / .audio-hi
+    # / .audio-mux / .subs-tmp, so one still standing says it never finished -
+    # and asking costs four stat calls, not a probe.
+    for tag in ENCODE_SCRATCH_TAGS:
+        if outp.with_name(outp.stem + tag + outp.suffix).exists():
+            return False
+    return True
+
+
+# The scratch an encode writes beside its output and removes when it is done.
+ENCODE_SCRATCH_TAGS = (".audio-tmp", ".audio-hi", ".audio-mux", ".subs-tmp")
 
 
 # ---------------------------------------------------------------------------
@@ -26251,13 +28972,16 @@ PICTURE_REPEAT = re.compile(r"Last message repeated (\d+) times?")
 
 
 def picture_errors(ffmpeg, path, total_s=0.0,
-                   points=PICTURE_POINTS, window=PICTURE_WINDOW_S):
+                   points=PICTURE_POINTS, window=PICTURE_WINDOW_S, tick=None):
     """Decoder complaints per thousand frames, sampled across a film.
 
     Returns (per_1k, complaints, frames), or None if nothing decoded.
 
     THE FILM ITSELF, not a re-encode of it. See PICTURE_ERR_PER_1K for what
     this measures and what the numbers were when the threshold was fitted.
+
+    tick(fraction) after each sample, for a bar: nine decodes of a 4K film
+    were ten seconds with the last film's readout still on screen.
     """
     if not ffmpeg or not Path(path).exists():
         return None
@@ -26266,6 +28990,11 @@ def picture_errors(ffmpeg, path, total_s=0.0,
     complaints = 0
     frames = 0
     for i in range(max(1, int(points))):
+        if tick is not None:
+            try:
+                tick(i / max(1, int(points)))
+            except Exception:                                    # noqa: BLE001
+                pass
         at = total_s * (i + 0.5) / max(1, int(points))
         rc, out = run([ffmpeg, "-hide_banner", "-nostdin",
                        "-loglevel", "warning", "-stats",
@@ -26508,6 +29237,40 @@ def encode_file(settings, inp, outp=None, may_delete_input=False,
     said yes to it about these particular files. It is not video.keep_original
     and does not consult it. Either way nothing goes until the encode has been
     read back and found sound.
+
+    THREE STEPS, so a batch can overlap them - see cmd_encode_batch.
+    encode_prepare decides everything before the encoder starts, encode_run
+    is the video pass with the audio beside it, and encode_finish joins the
+    audio in, adds the subtitles, checks the result and deals with the
+    original. Called in a row here, which is what this function always did.
+    """
+    job = encode_prepare(settings, inp, outp,
+                         may_delete_input=may_delete_input,
+                         replace_input=replace_input,
+                         source_has_holes=source_has_holes)
+    if job is None:
+        return None
+    if not encode_run(job):
+        return None
+    return encode_finish(job)
+
+
+class EncodeJob:
+    """One film between encode_prepare and encode_finish: what was decided."""
+
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def encode_prepare(settings, inp, outp=None, may_delete_input=False,
+                   replace_input=None, source_has_holes=False):
+    """Everything an encode decides before the encoder starts.
+
+    The picture check, the framing, the quality search and the AQ pricing,
+    then the commands for the video and audio passes. Returns an EncodeJob,
+    or None when there is nothing to encode with. Uses the encoder only for
+    the quality search's short samples, so a batch runs the next film's
+    preparation while this film's video pass has the GPU.
     """
     _enc_t0 = time.time()
     # A NEW FILE, so the descriptions of what an encode does are said again.
@@ -26551,7 +29314,14 @@ def encode_file(settings, inp, outp=None, may_delete_input=False,
     # it is worth - but the lossless is kept, so there is something left to
     # look at and something to re-make from. See PICTURE_ERR_PER_1K.
     if bool(sget(settings, "general.verify_picture", True)) and not DRY_RUN:
-        _pic = picture_errors(ffmpeg, inp, total_s)
+        bg_stage("checking the picture of", inp.stem)
+        pic_prog = Progress(f"checking the picture of {inp.name}"[:44],
+                            settings=settings, show_header=False,
+                            use_job_total=False, cues=False, run_at=0.0)
+        pic_prog.update(0.0)
+        _pic = picture_errors(ffmpeg, inp, total_s,
+                              tick=lambda f: pic_prog.update(f))
+        pic_prog.done()
         if _pic and say_picture_errors(inp.name, *_pic):
             may_delete_input = False
             replace_input = None
@@ -26638,10 +29408,10 @@ def encode_file(settings, inp, outp=None, may_delete_input=False,
                 info(line)
             v["quality"] = _cq3
     two_pass, why_two = False, ""
-    sep_audio, aud_tmp, aud_cmd = False, None, None
+    sep_audio, aud_jobs = False, []
+    cmd = None
     if backend == "handbrake":
         cmd = build_handbrake_encode(hb, inp, outp, v, plan)
-        rc, _ = run(cmd, mode="passthrough")
     else:
         two_pass, why_two = wants_second_pass(
             v, ffprobe_streams(ffprobe, inp) or {"streams": []})
@@ -26694,23 +29464,154 @@ def encode_file(settings, inp, outp=None, may_delete_input=False,
             # with no -map at all, and ffmpeg answers that with "Output file
             # does not contain any stream" rather than a silent film. Falling
             # back to one pass keeps that case behaving exactly as it did.
+            # TWO PASSES WHEN A HEAVY DECODER IS IN THE SET. See HEAVY_AUDIO:
+            # a TrueHD track sharing one ffmpeg with six AC-3s stopped dead
+            # three times out of three, at a different second each time and
+            # with exit 0. Alone it ran the full film twice. The single-pass
+            # command is still built first, so a file with no heavy track
+            # takes exactly the route it always did.
             aud_cmd = build_ffmpeg_encode(ffmpeg, ffprobe, inp, aud_tmp, v,
                                           plan, drop_subs=True, only="audio")
-            if "-map" not in aud_cmd or not encodes_any_audio(aud_cmd):
+            heavy_tmp = heavy_cmd = None
+            _light = _heavy = None
+            _probe = ffprobe_streams(ffprobe, inp) or {}
+            if any(st.get("codec_type") == "audio" and heavy_audio_stream(st)
+                   for st in (_probe.get("streams") or [])):
+                _light = build_ffmpeg_encode(
+                    ffmpeg, ffprobe, inp, aud_tmp, v, plan,
+                    drop_subs=True, only="audio_light")
+                heavy_tmp = note_scratch(
+                    outp.with_name(outp.stem + ".audio-hi" + outp.suffix),
+                    "a half-written lossless audio pass")
+                _heavy = build_ffmpeg_encode(
+                    ffmpeg, ffprobe, inp, heavy_tmp, v, plan,
+                    drop_subs=True, only="audio_heavy")
+            # See audio_pass_shape: the decision is one function so that the
+            # exact command shapes that broke it can be handed to it in a test.
+            _shape = audio_pass_shape(aud_cmd, _light, _heavy)
+            if _shape == "split":
+                aud_cmd, heavy_cmd = _light, _heavy
+                info("The lossless track is encoded in a pass of its "
+                     "own: sharing one ffmpeg with the other tracks "
+                     "stopped it part way through the film.")
+            elif heavy_tmp is not None:
+                forget_scratch(heavy_tmp)
+                heavy_tmp = heavy_cmd = None
+            if _shape == "none":
                 # Nothing to map, or nothing to encode: a pure stream copy is
                 # not what killed anything, and splitting it would cost a
                 # whole extra pass over the file to copy bytes twice.
                 if aud_tmp is not None:
                     forget_scratch(aud_tmp)
-                sep_audio, aud_tmp, aud_cmd = False, None, None
+                if heavy_tmp is not None:
+                    forget_scratch(heavy_tmp)
+                sep_audio, aud_jobs = False, []
+            else:
+                aud_jobs = [(aud_tmp, aud_cmd)]
+                if heavy_tmp is not None and heavy_cmd:
+                    # The heavy one first: add_audio keeps the given order, so
+                    # the film's main track stays track one.
+                    aud_jobs.insert(0, (heavy_tmp, heavy_cmd))
         if sep_audio:
             info("Encoding the audio in its own pass, then muxing it in. Two "
                  "encoders in one ffmpeg cost this app two hours of sound on "
                  "each of two three-hour films; alone, each one is steady.")
+            # Asked again now that sep_audio is known: the video pass about to
+            # be built carries no subtitles. See wants_second_pass.
+            if not two_pass:
+                two_pass, why_two = wants_second_pass(
+                    v, ffprobe_streams(ffprobe, inp) or {"streams": []},
+                    sep_audio=True)
+                if two_pass:
+                    info("Carrying the subtitles in a second pass")
+                    riplog("two_pass", why=why_two)
         cmd = build_ffmpeg_encode(ffmpeg, ffprobe, inp, outp, v, plan,
                                   drop_subs=two_pass,
                                   only="video" if sep_audio else None)
+    return EncodeJob(settings=settings, v=v, backend=backend, ffmpeg=ffmpeg,
+                     ffprobe=ffprobe, inp=inp, outp=outp, total_s=total_s,
+                     plan=plan, two_pass=two_pass, sep_audio=sep_audio,
+                     aud_jobs=aud_jobs, cmd=cmd, a_procs=[],
+                     may_delete_input=may_delete_input,
+                     replace_input=replace_input, t0=_enc_t0)
 
+
+def audio_fraction(a_procs, total_s):
+    """How far the slowest running audio pass has got, 0..1.
+
+    A pass that has exited counts as done; one that never started (DRY_RUN,
+    a failed launch) is run in the foreground afterwards and counts as not
+    started. With no length to measure against there is no fraction to give.
+    """
+    if not a_procs or not total_s or total_s <= 0:
+        return 0.0
+    fr = []
+    for _t, _c, pr in a_procs:
+        if pr is None:
+            fr.append(0.0)
+        elif pr.poll() is not None:
+            fr.append(1.0)
+        else:
+            fr.append(min(1.0, proc_seconds(pr) / float(total_s)))
+    return max(0.0, min(fr))
+
+
+def audio_lane_name(job):
+    """The lane a film's audio passes are drawn in - one per film, because
+    in a batch the next film's start beside this one's finish."""
+    return f"audio {Path(job.inp).stem}"
+
+
+def audio_lane(job, mem):
+    """Draw a film's running audio passes, at most twice a second.
+
+    Called from the video pass's stats lines. Says once, in the log, when the
+    audio was done and how long it took - which is how a pass that stalls
+    behind the picture gets noticed rather than inferred.
+    """
+    procs = [x for x in (job.a_procs or []) if x[2] is not None]
+    if not procs or mem.get("said"):
+        return
+    now = time.time()
+    if now - mem.get("at", 0.0) < 0.5:
+        return
+    mem["at"] = now
+    lane = audio_lane_name(job)
+    if all(pr.poll() is not None for _t, _c, pr in procs):
+        mem["said"] = True
+        lane_clear(lane)
+        t0 = min(pr.dr_seen.get("started") or now for _t, _c, pr in procs)
+        t1 = max(pr.dr_seen.get("ended") or now for _t, _c, pr in procs)
+        took = max(0.001, t1 - t0)
+        info(f"Audio finished in {human_time(took)}"
+             + (f" ({job.total_s / took:.0f}x)" if job.total_s else "")
+             + ", alongside the video.")
+        return
+    frac = audio_fraction(job.a_procs, job.total_s)
+    started = min(pr.dr_seen.get("started") or now for _t, _c, pr in procs)
+    elapsed = now - started
+    eta = (human_time(max(0.0, elapsed / frac - elapsed)) if frac > 0.01
+           else "--:--")
+    n = len(procs)
+    _lane_set(lane, stage="encoding the audio of", what=Path(job.inp).stem,
+              label=f"{n} audio pass{'es' if n != 1 else ''}", frac=frac,
+              eta=eta, elapsed=elapsed, done=None, total=None)
+
+
+def encode_run(job):
+    """The video pass, with the audio passes running beside it.
+
+    True when the video came out. On a failure the audio passes are stopped,
+    a stub output is removed, and False goes back.
+    """
+    settings, v, backend = job.settings, job.v, job.backend
+    inp, outp, total_s = job.inp, job.outp, job.total_s
+    ffmpeg, ffprobe, cmd = job.ffmpeg, job.ffprobe, job.cmd
+    sep_audio, aud_jobs = job.sep_audio, job.aud_jobs
+    _a_procs = []
+    if backend == "handbrake":
+        rc, _ = run(cmd, mode="passthrough")
+    else:
         def encoded_bytes():
             try:
                 return outp.stat().st_size
@@ -26739,6 +29640,10 @@ def encode_file(settings, inp, outp=None, may_delete_input=False,
                         cues=bool(sget(settings, "alerts.progress_on_encode",
                                        False)))
         prog.header()
+        # SAID AT ONCE, not at ffmpeg's first stats line: until then the bar
+        # was still labelled with the border scan that ran before it - about
+        # a second and a half on every film, measured on a test batch.
+        prog.update(0.0)
         # No stall watchdog for an encode by default. There is no disc in the
         # loop - the input is a file that has already been read off one
         # successfully - so the failure modes are "the encoder exited non-zero"
@@ -26771,34 +29676,48 @@ def encode_file(settings, inp, outp=None, may_delete_input=False,
         # THE TRADE, stated: a video failure now wastes the audio work rather
         # than skipping it. That is a few minutes of CPU against 20% of every
         # encode, and the process is killed the moment the video fails.
-        if sep_audio and aud_tmp is not None and aud_cmd:
-            _a_proc = start_proc(aud_cmd)
-            if _a_proc is not None:
+        if sep_audio and aud_jobs:
+            _a_procs = [(t, c, start_proc(c)) for t, c in aud_jobs]
+            job.a_procs = _a_procs
+            if any(pr is not None for _, _, pr in _a_procs):
                 info("Encoding the audio at the same time, in its own "
                      "process - it shares nothing with the video pass and it "
                      "is a fifth of the wall clock.")
         else:
-            _a_proc = None
+            _a_procs = []
         watch = (make_stall_watchdog(settings, f"encoding {inp.name}",
                                      seconds=enc_stall)
                  if enc_stall > 0 else None)
+        video_parse = ffmpeg_time_parser(
+            prog, total_s, watch, frame_count(ffmpeg, ffprobe, inp, total_s))
+        # THE AUDIO'S OWN BAR, moved off the video's stats lines: they arrive
+        # twice a second for as long as the picture is being made, and the
+        # audio passes are processes rather than threads, so nothing else
+        # would ever draw them.
+        _a_watch = {"at": 0.0, "said": False}
+
+        def parse(line):
+            video_parse(line)
+            audio_lane(job, _a_watch)
+
         try:
-            rc, _ = run(cmd, mode="stream",
-                        parser=ffmpeg_time_parser(
-                            prog, total_s, watch,
-                            frame_count(ffmpeg, ffprobe, inp, total_s)))
+            rc, _ = run(cmd, mode="stream", parser=parse)
         finally:
             if watch:
                 watch.stop()
         prog.done()
+    job.a_procs = _a_procs
     if rc != 0 or (not DRY_RUN and not outp.exists()):
-        if _a_proc is not None:
+        lane_clear(audio_lane_name(job))
+        for _t, _c, _pr in _a_procs:
+            if _pr is None:
+                continue
             # Nothing to mux it into, so it is only heat now.
             try:
-                _a_proc.terminate()
+                _pr.terminate()
             except Exception:                                    # noqa: BLE001
                 pass
-            finish_proc(_a_proc, "the audio pass")
+            finish_proc(_pr, "the audio pass")
         err(f"Encode failed for {inp.name}; keeping the original.")
         # AND TAKE THE STUB WITH IT - said after the failure, because probing
         # the wreckage can cost a few seconds and the news should not wait on
@@ -26825,7 +29744,15 @@ def encode_file(settings, inp, outp=None, may_delete_input=False,
         # partial behind costs a re-encode, deleting the wrong file costs the
         # film.
         if not DRY_RUN and outp.exists():
-            junk = not encode_already_there(outp)
+            # ON ITS SIZE, NOT encode_already_there. Found in review 23 Nov:
+            # that learned the same morning to say False when scratch sits
+            # beside the output - right for "skip it?", wrong here - so with
+            # --force a run whose video pass failed after its .audio-tmp was
+            # written deleted last week's good encode unchecked.
+            try:
+                junk = outp.stat().st_size < ENCODE_STUB_BYTES
+            except OSError:
+                junk = False
             if not junk and ffprobe:
                 junk = not encode_is_sound(ffprobe, inp, outp, ffmpeg,
                                            guarding_original=False)[0]
@@ -26834,26 +29761,68 @@ def encode_file(settings, inp, outp=None, may_delete_input=False,
                     outp.unlink()
                 except OSError:
                     pass
-        return None
-    if sep_audio and aud_tmp is not None and aud_cmd:
-        # It has been running the whole time the video was. On every film
-        # measured it finishes first, so this usually returns at once.
+        return False
+    return True
+
+
+def encode_finish(job):
+    """Everything after the video pass. The output path, or None.
+
+    The audio passes waited for and joined in, the subtitles' second pass,
+    the checks, the riplog line and the original. None means the encode is
+    not one to keep and the original stays, whatever was asked.
+    """
+    settings, v, backend = job.settings, job.v, job.backend
+    inp, outp, total_s = job.inp, job.outp, job.total_s
+    ffmpeg, ffprobe = job.ffmpeg, job.ffprobe
+    two_pass, sep_audio, aud_jobs = job.two_pass, job.sep_audio, job.aud_jobs
+    _a_procs = job.a_procs
+    may_delete_input, replace_input = job.may_delete_input, job.replace_input
+    _enc_t0 = job.t0
+    # The audio's lane comes down here: from now on the wait below is the
+    # readout, on whichever bar this step is being drawn on.
+    lane_clear(audio_lane_name(job))
+    if sep_audio and aud_jobs:
+        # They have been running the whole time the video was. On every film
+        # measured they finish first, so this usually returns at once.
         bg_stage("encoding the audio of", outp.stem)
         a_prog = Progress(f"finishing the audio for {outp.name}"[:44],
                           settings=settings, show_header=False,
                           use_job_total=False, cues=False, run_at=1.0)
         a_prog.header()
-        if _a_proc is not None:
-            a_rc, _ = finish_proc(_a_proc, "the audio pass")
-        else:
-            # DRY_RUN, or the launch failed. Do it the old way rather than
-            # skipping the audio.
-            a_rc, _ = run(aud_cmd, mode="stream",
-                          parser=ffmpeg_time_parser(a_prog, total_s),
-                          ignore_rc=True)
+        # A REAL BAR FOR THE WAIT. It sat at 100% for six minutes on the
+        # dremastered Fellowship - see start_proc - and nothing on screen
+        # said how far the audio had got. The slowest pass decides, because
+        # the wait is for all of them.
+        a_prog.update(audio_fraction(_a_procs, total_s))
+        _a_wait0 = time.time()
+        _a_late = any(pr is not None and pr.poll() is None
+                      for _t, _c, pr in _a_procs)
+        a_rc = 0
+        for _t, _c, _pr in _a_procs:
+            if _pr is not None:
+                _rc, _ = finish_proc(
+                    _pr, "the audio pass",
+                    tick=lambda: a_prog.update(
+                        audio_fraction(_a_procs, total_s)))
+                if cancel_requested():
+                    raise Cancelled()
+            else:
+                # DRY_RUN, or the launch failed. Do it the old way rather
+                # than skipping the audio.
+                _rc, _ = run(_c, mode="stream",
+                             parser=ffmpeg_time_parser(a_prog, total_s),
+                             ignore_rc=True)
+            # ANY of them failing loses tracks, so the first bad one decides.
+            if _rc != 0 or not _t.exists():
+                a_rc = _rc or 1
+                break
         a_prog.update(1.0)
         a_prog.done()
-        if a_rc != 0 or not aud_tmp.exists():
+        if _a_late and a_rc == 0:
+            info(f"Audio finished {human_time(time.time() - _a_wait0)} after "
+                 f"the video.")
+        if a_rc != 0:
             err(f"The audio pass failed for {inp.name}; keeping the original. "
                 f"The video-only encode is at {outp.name}.")
             return None
@@ -26862,14 +29831,15 @@ def encode_file(settings, inp, outp=None, may_delete_input=False,
                           settings=settings, show_header=False,
                           use_job_total=False, cues=False, run_at=1.0)
         m_prog.header()
-        merged = add_audio(ffmpeg, outp, aud_tmp, prog=m_prog,
-                           total_s=total_s)
+        merged = add_audio(ffmpeg, outp, [t for t, _ in aud_jobs],
+                           prog=m_prog, total_s=total_s)
         m_prog.update(1.0)
         m_prog.done()
-        try:
-            aud_tmp.unlink()
-        except OSError:
-            pass
+        for _t, _ in aud_jobs:
+            try:
+                _t.unlink()
+            except OSError:
+                pass
         if not merged:
             err(f"Could not put the audio into {outp.name}. Keeping "
                 f"{inp.name} whatever video.keep_original says - the encode "
@@ -27232,6 +30202,10 @@ def source_disc(path):
 
 
 def do_rip_video(settings, letter, disc):
+    global SPACE_SHORT
+    # Whatever is in SPACE_SHORT from here on is this rip's: an old refusal
+    # must not turn a disc that will not read into "no room".
+    SPACE_SHORT = ()
     v = dict(sget(settings, "video"))
     kind = "Blu-ray" if disc["type"] == "bluray" else "DVD"
     header(f"{kind}: {prettify_label(disc.get('label'))}")
@@ -27252,7 +30226,8 @@ def do_rip_video(settings, letter, disc):
         return do_rip_data(s2, letter, disc)
 
     makemkv = require_tool("makemkvcon", settings, f"{kind} decryption and remux")
-    ensure_makemkv_key(settings, disc["type"])
+    if not ensure_makemkv_key(settings, disc["type"]):
+        return None
     if disc.get("source"):
         # A folder or image, not a drive. Everything downstream is identical -
         # mm_source() turned the path into what makemkvcon wants and the three
@@ -27265,7 +30240,9 @@ def do_rip_video(settings, letter, disc):
         if idx is None:
             err(f"MakeMKV does not see drive {letter}:. Run 'doctor'.")
             return None
-    if not check_space(out_base, est, f"{kind} rip"):
+    # Only that the drive it goes to is THERE, before anything is read: how
+    # much room it needs is known after the scan, and is checked then.
+    if not check_space(out_base, 0, f"{kind} rip"):
         return None
 
     # Baseline before a byte is read, so anything counted afterwards happened
@@ -27404,6 +30381,17 @@ def do_rip_video(settings, letter, disc):
     chosen = select_titles(scan, spec, settings)
     _by_id = {t["id"]: t for t in scan.get("titles") or []}
     riplog_titles(scan, [_by_id.get(c, {"id": c}) for c in chosen])
+    # ROOM FOR WHAT WAS CHOSEN, by MakeMKV's own byte count for each title
+    # rather than a flat 60 GB decided before the scan. MEASURED 22 Nov: Age
+    # of Ultron was refused at "need ~60.0 GiB, free 52.7" before a sector
+    # was read - a 44 GB disc whose film is smaller still. A re-encode keeps
+    # the remux beside the encode until it is done, hence half as much again.
+    need = (sum(int((_by_id.get(c) or {}).get("bytes") or 0) for c in chosen)
+            or int(disc.get("fs_size") or 0) or est)
+    if v.get("compress"):
+        need = int(need * 1.5)
+    if not check_space(out_base, need, f"{kind} rip"):
+        return None
     stages.begin("saving the title(s)")
     info(f"Ripping title(s): {', '.join(map(str, chosen))}")
     names = _video_names(settings, disc, len(chosen))
@@ -27459,6 +30447,13 @@ def do_rip_video(settings, letter, disc):
                            v["makemkv_args"], settings)
         if DRY_RUN:
             continue
+        if not got and SPACE_SHORT:
+            # THE DRIVE IT WAS GOING TO, not the disc: it filled, or it went
+            # away. Neither is a read error, so neither goes to the salvage.
+            SPACE_SHORT = (SPACE_SHORT[0],
+                           SPACE_SHORT[1] or int(t.get("bytes") or need),
+                           SPACE_SHORT[2])
+            return None
         if not got and LAST_MM["reads"] and str(
                 sget(settings, "video.on_read_errors", "salvage")
         ).strip().lower() == "salvage":
@@ -28300,7 +31295,11 @@ def do_rip_video(settings, letter, disc):
         # now and its lossless remux is on the disk at four times the size it
         # needs to be; an auto-encode's remaining films are a list somebody
         # chose and will still be there afterwards.
-        BG.submit(f"encode {_label}", _tail, first=True)
+        # One disc, one kind of picture: its first title decides the lane.
+        # See encode_lane.
+        BG.submit(f"encode {_label}", _tail, first=True,
+                  lane=(encode_lane(settings, _outs[0]) if _outs
+                        else ""))
         _deferred = True
         # NO MORE NUMBERED STEPS IN THE FOREGROUND. The remaining ones are the
         # worker's and it reports them through bg_stage, so leaving the plan
@@ -28788,6 +31787,17 @@ atexit.register(lambda: stop_speaking())
 atexit.register(lambda: clean_scratch("the app exited"))
 
 
+def _bg_wait_reporter():
+    """An on_wait for BG.drain/shutdown: one line each time the queue moves."""
+    said = [None]
+
+    def waiting(n, what):
+        if said[0] != (n, what):
+            said[0] = (n, what)
+            info(f"  {n} left: {what or 'starting'}")
+    return waiting
+
+
 def bg_finish_on_exit():
     """Let the background worker finish before the process goes.
 
@@ -28807,14 +31817,7 @@ def bg_finish_on_exit():
     say("")
     info(f"Waiting for {BG.pending()} background job(s) before closing. "
          f"Nothing needs the drive.")
-    _said = [None]
-
-    def _waiting(n, what):
-        if _said[0] != (n, what):
-            _said[0] = (n, what)
-            info(f"  {n} left: {what or 'starting'}")
-
-    BG.shutdown(on_wait=_waiting)
+    BG.shutdown(on_wait=_bg_wait_reporter())
     _bg_report()
 
 
@@ -29081,6 +32084,211 @@ def play_sound(spec, settings=None):
             return False
 
 
+# ---- email (asked for 22 Nov) ----------------------------------------------
+# Which alerts are worth an email, in the two kinds asked for: it finished,
+# and it needs somebody. drive_lost is the jam - a wedged drive that only a
+# replug brings back.
+# disc_done SINCE 23 Nov. A disc whose film still has an encode to run
+# raises disc_done rather than rip_finished, and only rip_finished was
+# emailed - so the email for it waited for the encode. Black Panther's 4K
+# encode was queued behind Project Hail Mary's, and "the completion of black
+# panther did not send me a notification email" for hours. The drive being
+# free is the moment somebody at an auto-rip acts on; the film's own email
+# still follows when its encode is done.
+EMAIL_DONE_EVENTS = ("rip_finished", "disc_done", "all_done")
+EMAIL_PROBLEM_EVENTS = ("drive_lost", "needs_answer", "failure",
+                        "disc_refused")
+# Where a domain's mail goes out, by what the provider documents. Anything
+# not here is smtp.<domain>:587 with STARTTLS, or alerts.email_smtp.
+EMAIL_SERVERS = (("gmail.com", "smtp.gmail.com", 465),
+                 ("googlemail.com", "smtp.gmail.com", 465))
+# The app password's name in Windows' Credential Manager. Never the config:
+# that file travels with the folder.
+EMAIL_CRED_TARGET = "DiscRipper email"
+# The same message twice inside this many seconds is sent once: a wedge can
+# be announced again on every read that finds it still wedged.
+EMAIL_REPEAT_SECONDS = 600
+# (subject, when) of the last message sent. A tuple, so the guard on
+# module state has nothing to police.
+_EMAIL_LAST = ("", 0.0)
+
+
+class _CREDENTIALW(ctypes.Structure):
+    _fields_ = [("Flags", ctypes.wintypes.DWORD),
+                ("Type", ctypes.wintypes.DWORD),
+                ("TargetName", ctypes.c_wchar_p),
+                ("Comment", ctypes.c_wchar_p),
+                ("LastWritten", ctypes.wintypes.FILETIME),
+                ("CredentialBlobSize", ctypes.wintypes.DWORD),
+                ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+                ("Persist", ctypes.wintypes.DWORD),
+                ("AttributeCount", ctypes.wintypes.DWORD),
+                ("Attributes", ctypes.c_void_p),
+                ("TargetAlias", ctypes.c_wchar_p),
+                ("UserName", ctypes.c_wchar_p)]
+
+
+def email_password_save(user, password, target=EMAIL_CRED_TARGET):
+    """Keep the app password in Windows' Credential Manager. True if kept."""
+    if os.name != "nt":
+        return False
+    blob = str(password).encode("utf-16-le")
+    buf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
+    cred = _CREDENTIALW(Type=1, TargetName=target, UserName=str(user),
+                        CredentialBlobSize=len(blob),
+                        CredentialBlob=ctypes.cast(
+                            buf, ctypes.POINTER(ctypes.c_ubyte)),
+                        Persist=2)       # CRED_TYPE_GENERIC, LOCAL_MACHINE
+    try:
+        return bool(ctypes.windll.advapi32.CredWriteW(ctypes.byref(cred), 0))
+    except (OSError, AttributeError):
+        return False
+
+
+def email_password(target=EMAIL_CRED_TARGET):
+    """The saved app password, or None."""
+    if os.name != "nt":
+        return None
+    p = ctypes.POINTER(_CREDENTIALW)()
+    try:
+        adv = ctypes.windll.advapi32
+        if not adv.CredReadW(target, 1, 0, ctypes.byref(p)):
+            return None
+        try:
+            c = p.contents
+            raw = ctypes.string_at(c.CredentialBlob, c.CredentialBlobSize)
+            return raw.decode("utf-16-le") or None
+        finally:
+            adv.CredFree(p)
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def email_password_forget(target=EMAIL_CRED_TARGET):
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.advapi32.CredDeleteW(target, 1, 0))
+    except (OSError, AttributeError):
+        return False
+
+
+def email_server(settings, sender):
+    """(host, port) to send through."""
+    spec = str(sget(settings, "alerts.email_smtp", "") or "").strip()
+    if spec:
+        host, _, port = spec.partition(":")
+        return host.strip(), int(port) if port.strip().isdigit() else 587
+    domain = sender.rpartition("@")[2].lower()
+    for dom, host, port in EMAIL_SERVERS:
+        if domain == dom:
+            return host, port
+    return f"smtp.{domain}", 587
+
+
+def send_email(settings, to, subject, body, password=None):
+    """Send one message. "" when it went, otherwise what went wrong."""
+    import smtplib                                       # noqa: PLC0415
+    import ssl                                           # noqa: PLC0415
+    from email.message import EmailMessage               # noqa: PLC0415
+    sender = str(sget(settings, "alerts.email_from", "") or "").strip() or to
+    host, port = email_server(settings, sender)
+    pw = password if password is not None else email_password()
+    if not pw:
+        return (f"no app password is saved for {sender} - enter it in the "
+                f"auto-rip window")
+    msg = EmailMessage()
+    msg["From"], msg["To"], msg["Subject"] = sender, to, subject
+    msg.set_content(body)
+    try:
+        ctx = ssl.create_default_context()
+        if port == 465:
+            with smtplib.SMTP_SSL(host, port, timeout=30, context=ctx) as s:
+                s.login(sender, pw)
+                s.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=30) as s:
+                s.starttls(context=ctx)
+                s.login(sender, pw)
+                s.send_message(msg)
+    except Exception as e:                                       # noqa: BLE001
+        # ANY failure is a reason, not a dead thread. Found in review 23 Nov:
+        # only OSError and SMTPException were caught, and smtplib's login
+        # raises UnicodeEncodeError for a non-ASCII address or password - so
+        # the test button said "Sending a test to ..." for ever, and an
+        # alert's email left no line in the log at all.
+        return f"{host}:{port} - {type(e).__name__}: {e}"
+    return ""
+
+
+def email_text(event, message, title=None):
+    """(subject, body) for one alert."""
+    what = str(message or title or event).strip()
+    # NOT THE FOREGROUND'S DISC when the background is the one talking. JOB is
+    # the foreground job, so a batch encode's "Encode failed: Age of Ultron"
+    # went out on 22 Nov as "(The Bourne Ultimatum)" - the disc being ripped
+    # at the time, which had nothing to do with it. The message names its own
+    # film; a label from another job only misleads.
+    disc = "" if on_bg_thread() else str(JOB.get("label") or "").strip()
+    subject = f"{APP}: {what}"
+    if disc and disc.lower() not in what.lower():
+        subject += f" ({disc})"
+    lines = [what, ""]
+    if event == "disc_done":
+        lines += ["The rest of this film runs in the background, and another "
+                  "email follows when it is finished.", ""]
+    if disc:
+        lines.append(f"Disc: {disc}")
+    lines += [f"When: {time.strftime('%Y-%m-%d %H:%M')}",
+              f"Machine: {os.environ.get('COMPUTERNAME', '')}", "",
+              f"The details are in the log: {log_dir()}", "",
+              f"Sent by {APP} because alerts.email_to is set. The auto-rip "
+              f"window turns these off."]
+    return subject[:150], "\n".join(lines)
+
+
+def email_alert(settings, event, message=None, title=None):
+    """Email this alert if somebody asked for it. Returns the sending thread,
+    or None when nothing is sent.
+
+    An auto-rip's alerts, and the end of any run of several - the run's last
+    alert comes after it has stopped being unattended. Sent on a thread of its
+    own: a mail server that takes thirty seconds to answer must not hold up a
+    rip, and one that fails says so in the log and nowhere else.
+    """
+    global _EMAIL_LAST
+    to = str(sget(settings, "alerts.email_to", "") or "").strip()
+    if not to or "@" not in to:
+        return None
+    if not (JOB.get("unattended") or event == "all_done"):
+        return None
+    kind = ("done" if event in EMAIL_DONE_EVENTS else
+            "problem" if event in EMAIL_PROBLEM_EVENTS else "")
+    if not kind or not sget(settings, f"alerts.email_on_{kind}", True):
+        return None
+    subject, body = email_text(event, message, title)
+    now = time.time()
+    if subject == _EMAIL_LAST[0] and now - _EMAIL_LAST[1] < EMAIL_REPEAT_SECONDS:
+        return None
+    _EMAIL_LAST = (subject, now)
+
+    def go():
+        why = send_email(settings, to, subject, body)
+        if why:
+            warn(f"The email to {to} did not go: {why}")
+        else:
+            # IN THE LOG, not only the rip log: the send finishes seconds after
+            # the alert, by when that disc's rip log has usually been closed -
+            # and a sent email that left no trace anywhere (22 Nov, the first
+            # one, Age of Ultron) is one nobody can check went.
+            info(f"Emailed {to}: {subject}")
+            riplog("email", to=to, event=event, subject=subject)
+
+    t = threading.Thread(target=go, name="email", daemon=True)
+    t.start()
+    return t
+
+
 def alert(settings, event, message=None, title=None, facts=None,
           sink_as=None):
     """Fire the configured sound and/or notification for one event.
@@ -29102,11 +32310,38 @@ def alert(settings, event, message=None, title=None, facts=None,
     difference; this keeps the noise where it was and tells the window the
     truth.
     """
+    # A FILM FINISHED IN THE BACKGROUND IS NOT A DISC FINISHING. The rip
+    # tail already says so with sink_as; the auto-encode batch did not, so
+    # each of its films told the window "rip_finished" from the background
+    # thread - and the window filled the rip's bar, counted a disc and
+    # turned the strip green for a film it was drawing as background work.
+    # Decided here, once, rather than at each call site that can be reached
+    # from either thread.
+    if sink_as is None and on_bg_thread() and event in ("rip_finished",
+                                                        "failure"):
+        sink_as = "bg_done"
+    # A BACKGROUND STALL IS THE BACKGROUND'S. An encode's watchdog firing
+    # behind a rip arrived as a plain "stall" and the window drew it as the
+    # RIP reading hard - amber taskbar, "Reading hard" on the strip - over a
+    # drive that was reading perfectly (audited 23 Nov). The sound and the
+    # popup are unchanged; the window is told it is not about the disc.
+    if sink_as is None and on_bg_thread() and event == "stall":
+        sink_as = "bg_stall"
     if EVENT_SINK is not None:
         try:
             EVENT_SINK(str(sink_as or event), str(message or ""))
         except Exception:
             pass
+    # EMAIL HAS ITS OWN TICKS, AND THE MASTER SWITCH IS NOT ONE OF THEM.
+    # alerts.enabled is "the master switch for all sounds and notifications"
+    # (and --no-alerts "silence all sounds and notifications"); found in
+    # review 23 Nov that it returned before this, so unticking "Alerts on"
+    # to keep a house quiet overnight also stopped the emails ticked just
+    # below it - the one way of being told that makes no noise.
+    try:
+        email_alert(settings, event, message, title)
+    except Exception:                                            # noqa: BLE001
+        pass                     # an email is never the thing that stops a rip
     if not sget(settings, "alerts.enabled", True):
         return
     mode = str(sget(settings, f"alerts.on_{event}", "none")).lower()
@@ -29162,7 +32397,6 @@ class StallWatchdog:
         # cleared either way, so without this every refusal that took long
         # enough to notice was also recorded as a recovery.
         self.on_gave_up = on_gave_up
-        self._busy_said = None      # the read this was already said about
         self.phase = "starting"
         now = time.time()
         self.created = now
@@ -29698,6 +32932,7 @@ def read_size(sectors):
 # Ordinary reads are milliseconds; the ones that matter come back after
 # minutes, and those are worth saying out loud precisely because the wait
 # before them looked like a hang.
+# DRIVE-TUNED(BU40N) READ_SLOW_SECONDS: sits in the empty valley between 13.9 s single-sector and 260 s block failures -> this drive's failure-time distribution. See DRIVE-TUNING.md.
 READ_SLOW_SECONDS = 60.0
 
 # HOW LONG A READ HAS TO BE OUTSTANDING BEFORE THE DRIVE IS "WORKING HARD".
@@ -29709,6 +32944,7 @@ READ_SLOW_SECONDS = 60.0
 # It exists because alerts.stall_seconds is 180 against that 260 s budget: the
 # first notice arrived when the read was two thirds of the way to giving up,
 # and before that the strip sat still with nothing to explain it.
+# DRIVE-TUNED(BU40N) WORKING_HARD_SECONDS: healthy reads here take milliseconds plus transfer at 1x; 3 s means internal retries -> healthy per-read latency on this drive. See DRIVE-TUNING.md.
 WORKING_HARD_SECONDS = 3.0
 
 
@@ -30268,12 +33504,30 @@ def cmd_test_notify(settings):
 SHUTDOWN_DEFERRED = False
 
 
+SHUTDOWN_OWED = {}
+
+
 def maybe_shutdown(settings):
-    """Shut down if the user asked for it, once there is nothing left to rip."""
+    """Shut down if the user asked for it, once there is nothing left to rip.
+
+    NOT WHILE ANOTHER BACKGROUND JOB IS RUNNING. Found in review 23 Nov: with
+    two lanes, the GPU half of a split batch finished its HD films and shut
+    the machine down an hour into the CPU lane's 4K encode. The shutdown is
+    owed instead, and the lane that finishes the last job pays it - see
+    BackgroundJobs._lane_idle. A foreground run starting cancels the debt
+    (clear_cancel): its own end decides.
+    """
     if SHUTDOWN_DEFERRED or DRY_RUN:
         return False
     if not sget(settings, "general.shutdown_after"):
         return False
+    _others = BG.pending_others()
+    if _others:
+        SHUTDOWN_OWED["settings"] = settings
+        info(f"The shutdown waits for {_others} background job(s) still "
+             f"running, and happens when they finish.")
+        return False
+    SHUTDOWN_OWED.clear()
     warn("Shutting down in 60 s - run 'shutdown /a' to abort.")
     if SHUTDOWN_SINK is not None:
         try:
@@ -30710,7 +33964,9 @@ def cmd_doctor(settings):
         "ffmpeg": "compression, remuxing, verification",
         "ffprobe": "media inspection",
         "handbrake": "alternative video encoder (optional)",
+        "tsmuxer": "Blu-ray authoring, for 'burn' (optional)",
     }
+    optional = ("handbrake", "tsmuxer")
     missing = []
     for name, role in roles.items():
         p = find_tool(name, settings)
@@ -30722,7 +33978,7 @@ def cmd_doctor(settings):
             else:
                 ok(line)
         else:
-            (warn if name == "handbrake" else err)(f"{name}: NOT FOUND - {role}")
+            (warn if name in optional else err)(f"{name}: NOT FOUND - {role}")
             missing.append(name)
     say("")
     say(col("  Optical drives:", C.BOLD))
@@ -30767,12 +34023,32 @@ def cmd_doctor(settings):
             c = classify_disc(d["letter"], settle=False, settings=settings)
             info(f"detected type: {c['type']}"
                  + (f", {c['audio_tracks']} audio tracks" if c["audio_tracks"] else ""))
+    # WHAT CAN WRITE, asked of Windows' own burner rather than inferred from
+    # the drive's name: IMAPI reads the drive's profile list, which is the
+    # drive's own statement of the media it records.
+    if drives:
+        say("")
+        say(col("  Burning:", C.BOLD))
+        seen = burners()
+        for b in seen:
+            m = b.get("media") or {}
+            held = ("no disc" if not m else
+                    "a blank BD-R" if m.get("type") == 0x12 and m.get("blank")
+                    else "a blank BD-RE" if m.get("type") == 0x13
+                    and m.get("blank") else "a disc that is not blank"
+                    if m.get("type") in (0x12, 0x13) else "no Blu-ray blank")
+            (ok if b["writes_bd"] else info)(
+                f"{b['letter']}: {b['name']} - "
+                + ("writes Blu-ray" if b["writes_bd"]
+                   else "does not write Blu-ray") + f", holds {held}")
+        if not seen:
+            info("Windows' burner sees no drive.")
     say("")
     say(col("  Output locations:", C.BOLD))
     # resolved the way a rip resolves them, so what is printed here is where
     # discs actually land rather than what happens to be in the config
     _longest = 0
-    for kind in ("audio", "dvd", "bluray", "data"):
+    for kind in ("audio", "dvd", "bluray", "data", "burn"):
         p = out_dir_for(settings, kind)
         _longest = max(_longest, len(str(p)))
         try:
@@ -30794,11 +34070,11 @@ def cmd_doctor(settings):
     say("")
     info(f"Config file: {CONFIG_PATH}"
          + ("  [portable mode]" if portable_mode() else ""))
-    info(f"Logs: {(SCRIPT_DIR if portable_mode() else APPDATA_DIR) / 'logs'}")
+    info(f"Logs: {log_dir()}")
     if missing:
         say("")
         warn(f"Missing engines: {', '.join(missing)}. Run:  discripper.py setup")
-    return 0 if not [m for m in missing if m != "handbrake"] else 1
+    return 0 if not [m for m in missing if m not in optional] else 1
 
 
 _WINGET_ARCH = {"amd64": "x64", "arm64": "arm64", "x86": "x86"}
@@ -30890,6 +34166,55 @@ def _download_cyanrip():
         return False
 
 
+def _download_tsmuxer():
+    """tsMuxeR, the one pinned build, into tools. True when it is there.
+
+    Checked against TSMUXER_SHA256 before a byte is unpacked: the disc it
+    lays out is one somebody keeps, so the build that was read and tested is
+    the only one this will install.
+    """
+    if not ask_yn(f"Download tsMuxeR {TSMUXER_VERSION} (Blu-ray authoring, "
+                  f"for 'burn') from its GitHub release into "
+                  f"DiscRipper\\tools?", True):
+        return False
+    dest = TOOLS_DIR / "tsMuxeR.exe"
+    if DRY_RUN:
+        say(col("  DRY-RUN: ", C.MAGENTA) + f"download {TSMUXER_URL} -> "
+            + str(dest))
+        return False
+    manual = (f"Manual install: download tsMuxer-{TSMUXER_VERSION}-win64.zip "
+              f"from https://github.com/justdan96/tsMuxer/releases and put "
+              f"tsMuxeR.exe in {TOOLS_DIR}")
+    try:
+        import hashlib
+        import zipfile
+        info(f"Downloading {TSMUXER_URL}")
+        with _http_get(TSMUXER_URL) as r:
+            blob = r.read()
+        got = hashlib.sha256(blob).hexdigest()
+        if got != TSMUXER_SHA256:
+            warn(f"The download's SHA-256 is {got}, not the "
+                 f"{TSMUXER_SHA256} this version is pinned to; nothing was "
+                 f"installed. {manual}")
+            return False
+        with zipfile.ZipFile(io.BytesIO(blob)) as z:
+            member = next((n for n in z.namelist()
+                           if n.lower().endswith("tsmuxer.exe")), None)
+            if member is None:
+                warn(f"The release has no tsMuxeR.exe in it. {manual}")
+                return False
+            TOOLS_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_suffix(".part")
+            with z.open(member) as src, open(tmp, "wb") as out:
+                shutil.copyfileobj(src, out)
+            tmp.replace(dest)
+        ok(f"tsMuxeR {TSMUXER_VERSION} installed: {dest}")
+        return True
+    except Exception as e:                                       # noqa: BLE001
+        warn(f"Download failed ({e}). {manual}")
+        return False
+
+
 def cmd_setup(settings):
     header(f"{APP} setup - install ripping engines")
     say("  Each install asks first; nothing happens without your confirmation.\n")
@@ -30916,6 +34241,10 @@ def cmd_setup(settings):
         ok("cyanrip: already installed")
     else:
         _download_cyanrip()
+    if find_tool("tsmuxer", settings):
+        ok("tsMuxeR: already installed")
+    else:
+        _download_tsmuxer()
     # Part of installing the engines, not a footnote. A missing Java runtime
     # does not announce itself: the disc opens, the decoy playlists are all
     # present, and the failure looks like disc damage.
@@ -31351,14 +34680,27 @@ def feature_plan_disagrees(image_path, plan):
 
     The extents are the fingerprint: where the film physically sits. Two
     pressings of the same title agree on the runtime and disagree here.
+
+    THE FILM'S EXTENTS MUST MATCH EXACTLY; THE REST MAY GROW. `extents` is
+    the film plus every small file a plan asks for beside it, and that list
+    is this program's choice, not the disc's: on 27 Sep it gained the
+    content hash tables and layer 1's certificate. Compared for equality,
+    every image made before that would have been called another pressing
+    the first time it was resumed, and `discripper retry` refuses one of
+    those outright. So the stream extents (`units`) are compared exactly,
+    and the old plan's `extents` need only lie inside the new one's.
     """
     old = load_feature_plan(image_path)
     if not old or not plan:
         return ""
     a, b = old.get("extents"), plan.get("extents")
-    if a and b and [list(x) for x in a] != [list(x) for x in b]:
-        return (f"the film sits somewhere else on it: {len(b)} run(s) of "
-                f"disc against the {len(a)} this image was built from")
+    ua, ub = old.get("units"), plan.get("units")
+    if ((ua and ub and [list(x)[:3] for x in ua] != [list(x)[:3] for x in ub])
+            or (a and b and subtract_runs([tuple(x)[:2] for x in a],
+                                          [tuple(x)[:2] for x in b]))):
+        return (f"the film sits somewhere else on it: {len(b or ())} run(s) "
+                f"of disc against the {len(a or ())} this image was built "
+                f"from")
     if old.get("bytes") and plan.get("bytes") and old["bytes"] != plan["bytes"]:
         return (f"the film is a different size on it: "
                 f"{plan['bytes'] / 1e9:.2f} GB against "
@@ -31543,23 +34885,14 @@ def load_suspect(image_path, total_sectors, pad_mb=32):
     honestly is.
     """
     try:
-        raw = json.loads(suspect_path(image_path).read_text(encoding="utf-8"))
-        offs = [int(o) for o in (raw.get("offsets") or [])]
+        offs = [int(o) for o in (read_json_object(
+            suspect_path(image_path)).get("offsets") or [])]
     except (OSError, ValueError, AttributeError, TypeError):
         return []
     pad = max(1, int(pad_mb * (1 << 20) // SectorReader.SECTOR))
-    out = []
-    for o in offs:
-        c = o // SectorReader.SECTOR
-        out.append((max(0, c - pad), min(total_sectors, c + pad)))
-    out.sort()
-    merged = []
-    for a, b in out:
-        if merged and a <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
-        else:
-            merged.append((a, b))
-    return merged
+    return _coalesce_spans(
+        (max(0, c - pad), min(total_sectors, c + pad))
+        for c in (o // SectorReader.SECTOR for o in offs))
 
 
 # A STORE THAT OUTLIVES THE IMAGE. The sidecar below lives beside the .iso,
@@ -31571,6 +34904,7 @@ def load_suspect(image_path, total_sectors, pad_mb=32):
 # Keyed by label AND sector count, because a label alone collides - a shelf of
 # discs stamped DVD_VIDEO is not hypothetical - and two different discs sharing
 # a label AND an exact sector count is not a case worth designing for.
+# DRIVE-TUNED(BU40N) DEAD_STORE: every recorded dead range is a BU40N wedge, keyed by disc and not by drive -> key by drive too, or --forget-dead on another drive. See DRIVE-TUNING.md.
 DEAD_STORE = SCRIPT_DIR / "dead-sectors.json"
 
 
@@ -31583,11 +34917,7 @@ def disc_key(label, total_sectors):
 
 
 def _dead_store_read():
-    try:
-        got = json.loads(DEAD_STORE.read_text(encoding="utf-8"))
-        return got if isinstance(got, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return read_json_object(DEAD_STORE)
 
 
 def dead_ranges_path(image_path):
@@ -31596,8 +34926,9 @@ def dead_ranges_path(image_path):
     return p.with_name(p.stem + ".dead.json")
 
 
-def _sidecar_dead_ranges(image_path):
-    """[(start_sector, end_sector)] a previous run proved fatal to read.
+def _sidecar_dead_records(image_path):
+    """[(start_sector, end_sector, drive)] a previous run proved fatal to read.
+    `drive` is "" for a record older than drive attribution.
 
     Not the same as "unreadable". A sector that merely fails is worth another
     go, because the failure point moves - on one disc, four attempts each died
@@ -31634,18 +34965,75 @@ def _sidecar_dead_ranges(image_path):
         warn(f"{dead_ranges_path(image_path).name} is not in the expected "
              f"shape; ignoring it.")
         return []
+    return _dead_records_of(raw.get("ranges"))
+
+
+def _sidecar_dead_ranges(image_path):
+    """[(start_sector, end_sector)] a previous run proved fatal to read, on
+    ANY drive - see _sidecar_dead_records. Kept for the callers that want
+    every range regardless of which drive died on it."""
     out = []
-    for item in (raw.get("ranges") or []):
-        try:
-            a, b = int(item[0]), int(item[1])
-        except (TypeError, ValueError, IndexError, OverflowError, KeyError):
-            continue
-        if b > a:
+    for a, b, _d in _sidecar_dead_records(image_path):
+        if (a, b) not in out:
             out.append((a, b))
     return out
 
 
-def load_dead_ranges(image_path, key=""):
+# WHICH DRIVE DIED ON A RANGE, recorded beside the range since 27 Sep.
+#
+# A wedge - the drive drops the medium and only power brings it back - is a
+# property of the drive as much as of the disc. SALVAGE-VS-OTHER-TOOLS.md s.4
+# has it measured here on the BU40N more than a dozen times, reported on two
+# other MT1959 drives (WH16NS40, BW-16D1HT), and found in no Pioneer report;
+# and the lethality was measured to belong to the individual defect ON THIS
+# DRIVE: one disc's bad sector survived a touch and killed on the second,
+# another killed on first contact. None of that says what a different drive
+# does there. But the record carried no drive, so a second drive inherited
+# the BU40N's no-go zones whole - 64 MB of berth per range - and the only way
+# back into them was --forget-dead, which throws away the BU40N's record too.
+# Aaru keeps each run's hardware in its resume file for the same reason.
+#
+# So each range now says who recorded it: [start, end, "VENDOR PRODUCT REV"].
+# A plain [start, end] is a record from before this, and every one of those
+# came from the one BU40N this was built on - so they stay fatal on whatever
+# drive reads them, which is exactly what they did before. Old code reading a
+# new file takes the first two items and ignores the third, so a file written
+# here still keeps an older build off every range in it.
+
+
+def _dead_records_of(items):
+    """[(start, end, drive)] out of a stored "ranges" list. Anything that is
+    not a pair or triple of the right types is skipped, never raised on -
+    see _sidecar_dead_records for why a loader here must not end a run."""
+    out = []
+    for item in (items or []):
+        try:
+            a, b = int(item[0]), int(item[1])
+        except (TypeError, ValueError, IndexError, OverflowError, KeyError):
+            continue
+        if b <= a:
+            continue
+        d = ""
+        if isinstance(item, (list, tuple)) and len(item) > 2 \
+                and isinstance(item[2], str):
+            d = " ".join(item[2].split())
+        if (a, b, d) not in out:
+            out.append((a, b, d))
+    return out
+
+
+def dead_records(image_path, key=""):
+    """[(start, end, drive)] from BOTH stores, sorted. drive is "" for a
+    record older than drive attribution."""
+    out = list(_sidecar_dead_records(image_path))
+    for rec in store_dead_records(key):
+        if rec not in out:
+            out.append(rec)
+    out.sort()
+    return out
+
+
+def load_dead_ranges(image_path, key="", drive=""):
     """[(start, end)] a previous run proved fatal to read, from BOTH stores.
 
     UNION, and the sidecar is not privileged. A range is fatal or it is not,
@@ -31657,46 +35045,74 @@ def load_dead_ranges(image_path, key=""):
     The early returns in the sidecar reader are all failure paths - missing,
     unreadable, wrong shape - and every one of them used to mean the store
     was never consulted, which is the case that matters most.
+
+    FATAL ON `drive`. A range some OTHER drive recorded is left out - see
+    load_dead_elsewhere, which is where those go - and a range with no drive
+    recorded is kept, see the note above _dead_records_of. With `drive`
+    unknown ("") every range is kept, which is the behaviour from before
+    drive attribution, unchanged.
     """
-    out = list(_sidecar_dead_ranges(image_path))
-    for x, y in store_dead_ranges(key):
-        if (x, y) not in out:
-            out.append((x, y))
+    out = []
+    for a, b, d in dead_records(image_path, key):
+        if drive and d and d != drive:
+            continue
+        if (a, b) not in out:
+            out.append((a, b))
     out.sort()
     return out
 
 
-def store_dead_ranges(key):
-    """What the durable store knows about this disc. [] for an unknown key."""
+def load_dead_elsewhere(image_path, key="", drive=""):
+    """[(start, end)] recorded as fatal by a DIFFERENT drive, and not by this
+    one or by an unattributed record. [] when `drive` is unknown, because
+    then there is no telling another drive from this one."""
+    if not drive:
+        return []
+    mine = set(load_dead_ranges(image_path, key, drive))
+    return sorted({(a, b) for a, b, d in dead_records(image_path, key)
+                   if d and d != drive} - mine)
+
+
+def store_dead_records(key):
+    """(start, end, drive) the durable store knows for this disc."""
     if not key:
         return []
-    got = (_dead_store_read().get(key) or {}).get("ranges") or []
+    return _dead_records_of((_dead_store_read().get(key) or {})
+                            .get("ranges"))
+
+
+def store_dead_ranges(key):
+    """What the durable store knows about this disc. [] for an unknown key."""
     out = []
-    for item in got:
-        try:
-            x, y = int(item[0]), int(item[1])
-        except (TypeError, ValueError, IndexError):
-            continue
-        if y > x:
-            out.append((x, y))
+    for a, b, _d in store_dead_records(key):
+        if (a, b) not in out:
+            out.append((a, b))
     return out
 
 
+# DRIVE-TUNED(BU40N) DEAD_STORE: every recorded dead range is a BU40N wedge, keyed by disc and not by drive -> key by drive too, or --forget-dead on another drive. See DRIVE-TUNING.md.
 def save_dead_ranges(image_path, ranges, note="", key="", label="",
-                     total_sectors=0):
+                     total_sectors=0, drive=""):
     """Remember ranges that cost the drive, so nothing reads them again.
 
     Written TWICE, on purpose. The sidecar keeps resume working the way it
     always has - a run pointed at the same image finds it without being
     told anything. The store keeps the knowledge when the image is deleted,
     which is what happened to Gladiator's five ranges.
+
+    `drive` is the identity of the drive that died - see drive_identity -
+    and is stored as the range's third item. "" stores a plain pair, the
+    format from before drive attribution.
     """
-    have = {(x, y) for x, y in load_dead_ranges(image_path, key)}
-    have |= {(int(x), int(y)) for x, y in ranges if int(y) > int(x)}
+    drive = " ".join(str(drive or "").split())
+    have = set(dead_records(image_path, key))
+    have |= {(int(x), int(y), drive) for x, y in ranges if int(y) > int(x)}
     body = {"note": note or ("Ranges whose reading made the drive drop the "
                              "medium. Reading them again costs a replug and "
-                             "returns nothing."),
-            "ranges": sorted([list(v) for v in have])}
+                             "returns nothing. The third item, where there "
+                             "is one, is the drive that dropped it."),
+            "ranges": sorted([[a, b] + ([d] if d else [])
+                              for a, b, d in have])}
     okay = True
     try:
         dead_ranges_path(image_path).write_text(
@@ -31716,6 +35132,37 @@ def save_dead_ranges(image_path, ranges, note="", key="", label="",
             warn(f"could not record them in {DEAD_STORE.name}: {e}")
             okay = False
     return okay
+
+
+def forget_dead_ranges(image_path, key=""):
+    """Drop every fatal range recorded for this disc, from BOTH stores, on
+    every drive. Returns [(start, end)] of what was forgotten.
+
+    --forget-dead used to unlink the sidecar and nothing else, while
+    load_dead_ranges has read the durable store too ever since the store
+    existed - so on any disc with a label, every range it announced as "no
+    longer treated as fatal" came straight back from dead-sectors.json and
+    was skipped again, berth and all. Measured on a scripted run: with the
+    range in the store, --forget-dead read none of it. The store keeps the
+    knowledge when the IMAGE goes; it was never meant to outvote the one
+    flag whose whole job is to discard it.
+    """
+    old = load_dead_ranges(image_path, key)
+    try:
+        dead_ranges_path(image_path).unlink()
+    except OSError:
+        pass
+    if key:
+        store = _dead_store_read()
+        if key in store:
+            store.pop(key, None)
+            try:
+                DEAD_STORE.write_text(json.dumps(store, indent=2) + "\n",
+                                      encoding="utf-8", newline="\n")
+            except OSError as e:
+                warn(f"could not remove them from {DEAD_STORE.name}: {e} - "
+                     f"they will be skipped again on the next run.")
+    return old
 
 
 def drive_data_paths(letter):
@@ -31885,6 +35332,7 @@ def wait_for_drive(letter, minutes=0, poll=15, label="", settings=None):
     # This used to assert the DEEP answer for both, which is wrong half the
     # time and wrong in the expensive direction - it tells somebody to go and
     # replug an enclosure when fifteen seconds of software would have done.
+    # DRIVE-TUNED(BU40N) wait_for_drive: depth read from this bridge's tells (data handle refused, win32 1) and the BU40N tray-cycle cure -> the probe vector during a lost medium here. See DRIVE-TUNING.md.
     _probe = drive_probe(letter)
     _shallow = _probe.get("data") == 0
     if _shallow:
@@ -32012,7 +35460,7 @@ def wait_for_drive(letter, minutes=0, poll=15, label="", settings=None):
         time.sleep(max(2, int(poll)))
 
 
-def mm_stream_langs(source, settings=None, minutes=30, playlist=None):
+def mm_stream_langs(source, settings=None, playlist=None):
     """{"v": [lang...], "a": [...], "s": [...]} for the title being muxed.
 
     libbluray hands ffmpeg every stream untagged, and untagged audio reads as
@@ -32281,8 +35729,7 @@ def unit_to_sector(spans, unit, unit_size=0):
     return None
 
 
-def undecryptable_runs(iso, folder, plan=None, on_progress=None,
-                       max_units=0):
+def undecryptable_runs(iso, folder, plan=None):
     """Which units in the film will not decrypt. A dict, or None.
 
     THE METRIC damage_report ALREADY WANTED AND COULD NOT HAVE. It computes
@@ -32338,9 +35785,7 @@ def undecryptable_runs(iso, folder, plan=None, on_progress=None,
     crash on its own, so containment is the real fix: whatever libmmbd
     corrupts dies with the child, and a crash there is reported as "could
     not determine" instead of taking the salvage, or the whole GUI, down
-    with it. `on_progress` is accepted for signature compatibility but not
-    honoured - nothing currently passes it, and a Python callable cannot
-    cross the process boundary.
+    with it.
     """
     lib = _libmmbd_aacs()
     if lib is None:
@@ -32354,8 +35799,7 @@ def undecryptable_runs(iso, folder, plan=None, on_progress=None,
         return None
     mp = iso.with_suffix(".map")
     ranges = map_load(mp) if mp.exists() else []
-    return _undecryptable_runs_scan(str(iso), str(folder), spans, ranges,
-                                    int(max_units or 0))
+    return _undecryptable_runs_scan(str(iso), str(folder), spans, ranges, 0)
 
 
 # UNITS PER CHILD PROCESS, not just per queue message. Measured 7 Sep on
@@ -32538,22 +35982,15 @@ def _undecryptable_runs_worker(iso, folder, spans, ranges, max_units, q):
                         # zero-filled is already known undecryptable -
                         # nothing is lost by answering without asking.
                         if not any(one):
-                            bad += 1
-                            if cur and cur[0] + cur[1] == unit:
-                                cur = (cur[0], cur[1] + 1)
-                            else:
-                                if cur:
-                                    runs.append(cur)
-                                cur = (unit, 1)
-                            tested += 1
-                            unit += 1
-                            continue
-                        ctypes.memmove(buf, one, AACS_UNIT)
-                        lib.aacs_decrypt_unit(handle, buf)
-                        out = bytes(bytearray(buf))
+                            broken = True
+                        else:
+                            ctypes.memmove(buf, one, AACS_UNIT)
+                            lib.aacs_decrypt_unit(handle, buf)
+                            out = bytes(bytearray(buf))
+                            broken = any(out[j * 192 + UNIT_SYNC_OFF] != 0x47
+                                         for j in range(per))
                         tested += 1
-                        if any(out[j * 192 + UNIT_SYNC_OFF] != 0x47
-                               for j in range(per)):
+                        if broken:
                             bad += 1
                             if cur and cur[0] + cur[1] == unit:
                                 cur = (cur[0], cur[1] + 1)
@@ -32727,6 +36164,659 @@ def load_undec_sectors(iso):
     if not side.exists():
         return []
     return json_runs(read_json_object(side).get("sectors"))
+
+
+# ---------------------------------------------------------------------------
+# The disc's own checksum of its film: AACS content hash tables
+# ---------------------------------------------------------------------------
+#
+# EVERY OTHER CHECK HERE ASKS WHETHER THE BYTES ARE PLAUSIBLE; this one asks
+# whether they are THE disc's. AACS makes every pressed Blu-ray carry an
+# 8-byte hash of each 96-sector stretch of every clip, over the bytes as
+# recorded - encrypted - so checking it needs no keys, no engine and no
+# decryption. MakeMKV checks it (its "hash check failed", MSG:4004) and this
+# program only ever read MakeMKV's opinion of it: on The Martian's image
+# "every AACS content hash fails" was a line in MakeMKV's log, three days
+# before anything here could say the payload was wrong.
+
+# A HASH UNIT IS 96 SECTORS, 196,608 bytes, cut from the head of each clip -
+# AACS Blu-ray Disc Pre-recorded Book 0.921, section 2.3.1. That is exactly
+# 32 aligned units (AACS_UNIT is 3 sectors), so a hash unit starts on an
+# aligned-unit boundary, and a clip's tail shorter than 96 sectors carries no
+# hash at all.
+CHT_UNIT_SECTORS = 96
+CHT_UNIT_BYTES = CHT_UNIT_SECTORS * 2048
+# One certificate and one table per physical layer (sections 2.1, 2.3.1):
+# Content000.cer / ContentHash000.tbl for layer 0, 001 for layer 1, and a
+# three-layer BDXL disc has a 002. Four is headroom, not a layer count.
+CHT_MAX_LAYERS = 4
+# The hash units of the film whose bytes are not the disc's, in ground the
+# map calls read. BESIDE .undec.json, not inside it - see say_content_hash.
+CHT_SIDECAR = ".cht.json"
+
+
+def parse_content_cert(data):
+    """The fields of an AACS Content00N.cer the hash check reads, or None.
+
+    Table 2-1 of the BD Pre-recorded Book: byte 0 the certificate type, 2-5
+    Total_Number_of_HashUnits (the disc), 6 Total_Number_of_Layers, 7
+    Layer_Number, 8-11 Number_of_HashUnits (this layer), 12-13
+    Number_of_Digests - one per clip of 96 sectors or more on this layer.
+    Big-endian, like every multi-byte field in AACS (Common book 1.7.2).
+
+    THE BUS-ENCRYPTION FLAG IS BYTE 1, BIT 7. The spec prints byte 1 as
+    reserved; libaacs reads the flag there (content_cert.c,
+    `bus_encryption_enabled_flag = p[1] >> 7`) and that is the bit
+    aacs_get_bus_encryption reports as AACS_BUS_ENCRYPTION_ENABLED. With it
+    set the drive encrypts every flagged sector again on the link to the host
+    unless LibreDrive has switched that off - and the content hash is over
+    the bytes as RECORDED, so an image read through bus encryption fails every
+    hash.
+
+    Type 0x10 is AACS 2 (4K UHD); libaacs accepts it beside 0x00 and nothing
+    else. Its table is hashed with SHA-256 rather than SHA-1 according to the
+    one public description found (xreveal's Content Hash Verifier). No disc
+    here has confirmed that.
+    """
+    if not data or len(data) < 14:
+        return None
+    kind = data[0]
+    if kind not in (0x00, 0x10):
+        return None
+    total, = struct.unpack_from(">I", data, 2)
+    units, = struct.unpack_from(">I", data, 8)
+    digests, = struct.unpack_from(">H", data, 12)
+    return {"type": kind, "aacs2": kind == 0x10,
+            "bus_encryption": bool(data[1] & 0x80),
+            "total_units": total, "layers": data[6], "layer": data[7],
+            "units": units, "digests": digests}
+
+
+def parse_content_hash_table(data, digests, units):
+    """([{clip, start, offset, first, count}], hash bytes) or None.
+
+    Table 2-2: `digests` rows of (Starting_HU_Num, Clip_Num,
+    HU_Offset_in_Clip), 32 bits each, then `units` hash values of 8 bytes.
+    BOTH COUNTS LIVE IN THE CERTIFICATE - the table has no header of its own,
+    so it cannot be read without Content00N.cer beside it.
+
+    STARTING_HU_NUM IS NUMBERED ACROSS THE DISC AND THE HASH VALUES ARE NOT.
+    The note under Table 2-2 says ContentHash001.tbl's first row starts at
+    layer 0's Number_of_HashUnits (Figure 2-2: 6, on a disc whose layer 0
+    has 6), while each table's hash values are its own, indexed from 0. So a
+    row's hashes begin at its Starting_HU_Num less the FIRST row's - `first` -
+    and run to the next row's start, or to the end of the table for the last.
+    HU_Offset_in_Clip is where in the clip that row begins, in hash units: 0
+    unless the clip began on the layer before.
+
+    None when these bytes cannot be that table: too short for the counts, or
+    starts that go backwards or past the end. A zero-filled hole parses as
+    neither - the counts come from the certificate - so the caller has to
+    have checked that both files were read.
+    """
+    if digests <= 0 or units <= 0:
+        return None
+    head = 12 * digests
+    if not data or len(data) < head + 8 * units:
+        return None
+    rows = [struct.unpack_from(">III", data, 12 * i) for i in range(digests)]
+    base = rows[0][0]
+    out = []
+    for i, (start, clip, offset) in enumerate(rows):
+        nxt = rows[i + 1][0] if i + 1 < len(rows) else base + units
+        first, count = start - base, nxt - start
+        if count < 0 or first < 0 or first + count > units:
+            return None
+        out.append({"clip": clip, "start": start, "offset": offset,
+                    "first": first, "count": count})
+    return out, bytes(data[head:head + 8 * units])
+
+
+def cht_digest(data, aacs2=False):
+    """The digest a hash unit's stored value is cut from.
+
+    Which 8 of its bytes are stored is a separate question - see
+    cht_stored_value - because "the least significant 64 bits" has to be
+    turned into a byte range, and that is the one part of this check that
+    rests on reading a spec rather than on a disc.
+    """
+    import hashlib
+    return (hashlib.sha256 if aacs2 else hashlib.sha1)(data).digest()
+
+
+def cht_stored_value(digest, order="lsb"):
+    """The 8 bytes of a digest that the table stores.
+
+    "lsb": THE LAST 8 BYTES, and that is the reading every source agrees on.
+    Section 2.3.2.1 stores [SHA-1(Hash_Unit)]lsb_64; the Common book (1.7.2)
+    makes byte 0 of any multi-byte value its MOST significant byte, and
+    SHA-1's output is H0..H4 written big-endian - so its least significant 64
+    bits are bytes 12-19. libaacs applies the same notation the same way the
+    other round: the Media Key check [AES-128D(Km, Vd)]msb_64 ==
+    0123456789ABCDEF is `memcmp(dec_vd, "\\x01\\x23...", 8)`, the FIRST 8
+    bytes (mk.c). xreveal's verifier calls it "the lower 8 bytes".
+
+    "msb" is the other candidate and exists only so the check can SAY if a
+    real disc disagrees: content_hash_verify tallies both on every unit it
+    checks and goes with whichever matches more, which on a mostly good image
+    is one order matching nearly everything and the other nothing.
+    """
+    return digest[-8:] if order == "lsb" else digest[:8]
+
+
+def runs_cover(runs, lba, count, starts=None):
+    """Is [lba, lba+count) inside one of these sorted, merged runs?
+
+    `starts` is [a for a, _c in runs], passed in by a caller asking many
+    times so the list is not rebuilt per question.
+    """
+    if count <= 0:
+        return True
+    if starts is None:
+        starts = [a for a, _c in runs]
+    i = bisect.bisect_right(starts, lba) - 1
+    return i >= 0 and runs[i][0] + runs[i][1] >= lba + count
+
+
+def _file_pieces(extents, lo, hi):
+    """[(lba, sectors)] holding bytes [lo, hi) of a file, IN FILE ORDER.
+
+    Two pieces when the range crosses from one extent to the next, which a
+    hash unit does wherever a clip's extent is not a multiple of 96 sectors.
+    Not sorted and not merge_runs'd: a fragmented file's extents need not
+    climb the disc, and the hash is over the bytes in the order the FILE has
+    them. None when any of it is sparse, past the end, or off a sector.
+    """
+    out = []
+    at = 0
+    for ex in extents:
+        end = at + ex.bytes
+        if end > lo and at < hi:
+            if not ex.recorded:
+                return None
+            a, b = max(lo, at), min(hi, end)
+            if (a - at) % 2048 or (b - a) % 2048:
+                return None
+            lba, n = ex.lba + (a - at) // 2048, (b - a) // 2048
+            if out and out[-1][0] + out[-1][1] == lba:
+                out[-1] = (out[-1][0], out[-1][1] + n)
+            else:
+                out.append((lba, n))
+        at = end
+        if at >= hi:
+            break
+    if sum(n for _l, n in out) * 2048 != hi - lo:
+        return None
+    return out
+
+
+def _done_runs(ranges):
+    """Merged MAP_DONE runs, or None when there is no map to consult.
+
+    NO MAP MEANS EVERYTHING WAS READ, the same answer the decrypt scan's
+    read_here gives: an .iso nobody salvaged has no map and no holes.
+    """
+    if not ranges:
+        return None
+    return merge_runs([(a, c) for a, c, st in ranges if st == MAP_DONE])
+
+
+def content_hash_plan(vol, ranges=None):
+    """Every hash unit the disc's own tables describe, located on the disc.
+
+    A dict:
+      units          [(lba, pieces, expected, clip)] sorted by lba, `pieces`
+                     being _file_pieces' [(lba, sectors)] in file order
+      reason         "" when there is a table to check against; otherwise
+                     what stopped it, as a clause
+      layers         tables read; `missing` names the files on the disc
+                     that are not in this image and `unparsed` the ones that
+                     are and do not parse - either way that layer's units go
+                     unchecked
+      aacs2, bus_encryption    from the certificates
+      tail_of        {clip: sectors at its end too short to be hashed}
+      unmapped       units the table names that the clip cannot place
+
+    THE TABLE HAS TO BE IN THE IMAGE, not merely on the disc. A feature-only
+    image made before feature_plan asked for ContentHash*.tbl skipped it, and
+    a skipped file reads as zeros that parse perfectly as a certificate for a
+    disc with no film. So each file is only read when the map calls every one
+    of its sectors read, and AACS/DUPLICATE - which section 2.1 and 2.3.1
+    require to hold the same files - is the second place asked.
+    """
+    out = {"units": [], "reason": "", "layers": 0, "missing": [],
+           "unparsed": [], "aacs2": False, "bus_encryption": False,
+           "tail_of": {}, "unmapped": 0}
+    if vol is None:
+        out["reason"] = "the filesystem in the image does not parse"
+        return out
+    done = _done_runs(ranges)
+    starts = [a for a, _c in done] if done is not None else None
+
+    def readable(entry):
+        if done is None:
+            return True
+        return all(runs_cover(done, ex.lba, ex.sectors, starts)
+                   for ex in entry.extents if ex.recorded and ex.sectors)
+
+    def find(name):
+        """(entry read into the image, or None; whether the disc has it)."""
+        seen = False
+        for where in ("AACS", "AACS/DUPLICATE"):
+            try:
+                e = vol.find(f"{where}/{name}")
+            except (UDFError, OSError):
+                e = None
+            if e is None or e.is_dir:
+                continue
+            seen = True
+            if readable(e):
+                return e, True
+        return None, seen
+
+    tables = []
+    unparsed = out["unparsed"] = []
+    for n in range(CHT_MAX_LAYERS):
+        cer, cer_on_disc = find(f"Content{n:03d}.cer")
+        tbl, tbl_on_disc = find(f"ContentHash{n:03d}.tbl")
+        if not cer_on_disc and not tbl_on_disc:
+            break
+        unread = [name for e, seen, name in (
+            (tbl, tbl_on_disc, f"ContentHash{n:03d}.tbl"),
+            (cer, cer_on_disc, f"Content{n:03d}.cer")) if e is None and seen]
+        if unread:
+            out["missing"].append(unread[0])
+            continue
+        if cer is None or tbl is None:
+            # Half a pair on the disc: nothing to read this layer against.
+            unparsed.append(f"ContentHash{n:03d}.tbl" if cer is None
+                            else f"Content{n:03d}.cer")
+            continue
+        try:
+            cert = parse_content_cert(udf_read_file(vol, cer))
+            raw = udf_read_file(vol, tbl) if cert else b""
+        except (UDFError, OSError):
+            cert, raw = None, b""
+        if cert is None:
+            unparsed.append(cer.name)
+            continue
+        out["aacs2"] = out["aacs2"] or cert["aacs2"]
+        out["bus_encryption"] = out["bus_encryption"] or cert["bus_encryption"]
+        if not cert["units"]:
+            # A ZERO-BYTE TABLE IS A VALID ONE: section 2.3.1, for a layer
+            # with no clip of 96 sectors or more.
+            out["layers"] += 1
+            continue
+        parsed = parse_content_hash_table(raw, cert["digests"], cert["units"])
+        if parsed is None:
+            unparsed.append(tbl.name)
+            continue
+        out["layers"] += 1
+        tables.append(parsed)
+    if not tables:
+        if out["missing"]:
+            out["reason"] = (f"{', '.join(out['missing'])} is on the disc and "
+                             f"not in this image")
+        elif unparsed:
+            out["reason"] = (f"{', '.join(unparsed)} does not parse against "
+                             f"its certificate")
+        elif not out["layers"]:
+            out["reason"] = "the disc carries no content hash table"
+        else:
+            out["reason"] = "the disc's content hash tables are empty"
+        return out
+
+    files, hashed = {}, {}
+    # THE DIRECTORY ONCE, not once per clip. find() lists BDMV/STREAM afresh
+    # every time it is asked, and a disc's table names every clip on it -
+    # hundreds, in a directory of hundreds.
+    try:
+        listed = {e.name.lower(): e for e in vol.walk("BDMV/STREAM")
+                  if not e.is_dir}
+    except (UDFError, OSError, AttributeError):
+        listed = {}
+    units = []
+    for rows, blob in tables:
+        for row in rows:
+            clip = f"{row['clip']:05d}"
+            if clip not in files:
+                files[clip] = listed.get(f"{clip}.m2ts")
+                if files[clip] is None:
+                    try:
+                        files[clip] = vol.find(f"BDMV/STREAM/{clip}.m2ts")
+                    except (UDFError, OSError):
+                        files[clip] = None
+            e = files[clip]
+            if e is None or e.is_dir:
+                out["unmapped"] += row["count"]
+                continue
+            hashed[clip] = hashed.get(clip, 0) + row["count"]
+            for k in range(row["count"]):
+                lo = (row["offset"] + k) * CHT_UNIT_BYTES
+                pieces = _file_pieces(e.extents, lo, lo + CHT_UNIT_BYTES)
+                if not pieces:
+                    out["unmapped"] += 1
+                    continue
+                j = 8 * (row["first"] + k)
+                units.append((pieces[0][0], pieces, blob[j:j + 8], clip))
+    for clip, n in hashed.items():
+        tail = files[clip].size - n * CHT_UNIT_BYTES
+        if tail > 0:
+            out["tail_of"][clip] = -(-tail // 2048)
+    units.sort(key=lambda u: u[0])
+    out["units"] = units
+    return out
+
+
+def content_hash_verify(path, plan, ranges=None, within=None, tick=None):
+    """Hash the image's bytes for each of `plan`'s units. A dict of counts.
+
+    `within` narrows it to [(lba, count)] runs - the film's extents, or one
+    band - and a unit is in scope only if ALL of it lies inside them. Units
+    whose sectors the map does not all call read are counted as `holes` and
+    not hashed: they are already known to be missing, and a hash of zeros
+    says nothing new.
+
+    Returns units, checked, matched, failed, holes, order, lsb, msb,
+    failed_runs and matched_runs ([(lba, count)] merged), tails and
+    tail_sectors for the clips in scope, and clips {clip: {units, checked,
+    matched, failed, holes}}.
+
+    BOTH BYTE ORDERS ARE TALLIED on every unit - see cht_stored_value - and
+    the verdicts use whichever matched more, the spec's "lsb" on a tie. A
+    tie at zero is the answer on an image whose payload is wrong
+    everywhere, which is a finding, not a reason to prefer the other order.
+    """
+    done = _done_runs(ranges)
+    dstarts = [a for a, _c in done] if done is not None else None
+    scope = merge_runs(within) if within else None
+    sstarts = [a for a, _c in scope] if scope is not None else None
+    aacs2 = bool(plan.get("aacs2"))
+    rows = []                   # (pieces, expected, clip, lsb, msb | None)
+    per = {}
+    nl = nm = 0
+    todo = [u for u in plan.get("units") or ()
+            if scope is None or all(runs_cover(scope, a, c, sstarts)
+                                    for a, c in u[1])]
+    total = len(todo) or 1
+    try:
+        fh = open(path, "rb")
+    except OSError:
+        fh = None
+    try:
+        for i, (_lba, pieces, want, clip) in enumerate(todo):
+            c = per.setdefault(clip, {"units": 0, "checked": 0, "matched": 0,
+                                      "failed": 0, "holes": 0})
+            c["units"] += 1
+            data = b""
+            if fh is not None and (done is None or all(
+                    runs_cover(done, a, n, dstarts) for a, n in pieces)):
+                for a, n in pieces:
+                    fh.seek(a * 2048)
+                    data += fh.read(n * 2048)
+            if len(data) != CHT_UNIT_BYTES:
+                # A hole, or an image shorter than its map - either way these
+                # bytes are not there to judge.
+                c["holes"] += 1
+                rows.append((pieces, want, clip, None, None))
+                continue
+            dg = cht_digest(data, aacs2)
+            lsb = cht_stored_value(dg, "lsb") == want
+            msb = cht_stored_value(dg, "msb") == want
+            nl += lsb
+            nm += msb
+            c["checked"] += 1
+            rows.append((pieces, want, clip, lsb, msb))
+            if tick and not i % 512:
+                tick(i / total)
+    finally:
+        if fh is not None:
+            fh.close()
+    order = "msb" if nm > nl else "lsb"
+    failed_runs, matched_runs = [], []
+    for pieces, _want, clip, lsb, msb in rows:
+        if lsb is not None:
+            verdict = "match" if (lsb if order == "lsb" else msb) else "fail"
+            per[clip]["matched" if verdict == "match" else "failed"] += 1
+            (matched_runs if verdict == "match" else failed_runs).extend(
+                pieces)
+    tails = {k: v for k, v in (plan.get("tail_of") or {}).items() if k in per}
+    out = {"units": len(todo),
+           "checked": sum(c["checked"] for c in per.values()),
+           "matched": sum(c["matched"] for c in per.values()),
+           "failed": sum(c["failed"] for c in per.values()),
+           "holes": sum(c["holes"] for c in per.values()),
+           "order": order, "lsb": nl, "msb": nm,
+           "failed_runs": merge_runs(failed_runs),
+           "matched_runs": merge_runs(matched_runs),
+           "tails": len(tails), "tail_sectors": sum(tails.values()),
+           "clips": per}
+    return out
+
+
+def content_hash_plan_for_image(iso, ranges=None):
+    """content_hash_plan on the filesystem inside an image, closed after."""
+    vol = udf_reader_for_image(iso)
+    try:
+        return content_hash_plan(vol, ranges)
+    finally:
+        if vol is not None:
+            try:
+                vol._fh.close()
+            except (AttributeError, OSError):
+                pass
+
+
+def cht_hasher(result):
+    """bytes -> the 8 bytes the table would store, as `result` found them.
+
+    For verified_reread, which proves a re-read unit by its hash: same
+    algorithm (SHA-256 on AACS 2) and the same byte order the check settled
+    on.
+    """
+    aacs2 = bool(result.get("aacs2"))
+    order = result.get("order") or "lsb"
+    return lambda data: cht_stored_value(cht_digest(data, aacs2), order)
+
+
+def content_hash_check(iso, ranges=None, within=None, vol=None, tick=None):
+    """Check an image against the disc's own AACS content hash tables.
+
+    The one call a caller needs: content_hash_plan to find the tables and
+    place every unit, then content_hash_verify to hash the image. `ranges`
+    is the map, loaded from beside the image when not given; `vol` an open
+    UDFVolume, opened on the image when not given.
+
+    Always a dict. `table` says whether there was anything to check
+    against, and when it is False `reason` says why and nothing else is
+    counted. layers, missing, aacs2, bus_encryption and unmapped come from
+    the plan whatever happens, so a caller can report the bus-encryption
+    flag even when the table itself did not make it into the image.
+
+    COST, estimated rather than measured on a real image: SHA-1 runs at
+    1,334 MB/s on 196,608-byte units on the machine this was written on, so
+    a 27 GB feature is about 20 s of hashing, and on a spinning disk the
+    read of the image, not the hash, is what the check waits for.
+    """
+    iso = Path(iso)
+    if ranges is None:
+        mp = iso.with_suffix(".map")
+        ranges = map_load(mp) if mp.exists() else []
+    plan = (content_hash_plan(vol, ranges) if vol is not None
+            else content_hash_plan_for_image(iso, ranges))
+    got = {k: plan[k] for k in ("reason", "layers", "missing", "unparsed",
+                                "aacs2", "bus_encryption", "unmapped")}
+    got["table"] = not plan["reason"]
+    if not got["table"]:
+        return got
+    got.update(content_hash_verify(iso, plan, ranges, within=within,
+                                   tick=tick))
+    return got
+
+
+def cht_sidecar_path(iso):
+    return Path(iso).with_suffix(CHT_SIDECAR)
+
+
+def load_cht_sectors(iso):
+    """[(lba, count)] of film that failed its content hash, or []."""
+    side = cht_sidecar_path(iso)
+    if not side.exists():
+        return []
+    return json_runs(read_json_object(side).get("sectors"))
+
+
+def cht_forget(iso, runs):
+    """Drop `runs` from the content hash sidecar. Sectors dropped.
+
+    The same job undec_forget does for its own file, and for the same
+    reason: a re-read leaves the map exactly as it was, so only the caller
+    comparing the bytes before and after can say what came back.
+    """
+    was = load_cht_sectors(iso)
+    keep = subtract_runs(was, runs or ())
+    dropped = runs_sectors(was) - runs_sectors(keep)
+    if not dropped:
+        return 0
+    side = cht_sidecar_path(iso)
+    try:
+        if not keep:
+            side.unlink(missing_ok=True)
+            return dropped
+        d = read_json_object(side)
+        d["sectors"] = [[a, c] for a, c in keep]
+        side.write_text(json.dumps(d, indent=2), encoding="utf-8",
+                        newline=chr(10))
+    except OSError as e:
+        warn(f"could not update {side.name}: {e}")
+        return 0
+    return dropped
+
+
+def load_reask_sectors(iso):
+    """[(lba, count)] the map calls read that are not the film. Both sidecars.
+
+    The decrypt scan's .undec.json (units that would not decrypt, and what
+    the repair filled) and the content hash check's .cht.json (units whose
+    bytes are not the disc's). --reread-undecryptable asks for all of it.
+    """
+    return merge_runs(list(load_undec_sectors(iso))
+                      + list(load_cht_sectors(iso)))
+
+
+def say_content_hash(iso, got):
+    """Report a content hash check, and keep its failures for a re-read.
+
+    ITS OWN SIDECAR, NOT A THIRD LIST IN .undec.json. The decrypt scan owns
+    that file and rewrites it wholesale in step 5: it replaces `sectors`
+    with its own runs when any unit fails, and deletes the file when every
+    unit decrypts. A unit whose bytes are not the disc's usually decrypts
+    perfectly - a replayed unit is real ciphertext from somewhere else - so
+    a clean decrypt scan would have erased exactly what this check found.
+    Two files, each rewritten only by the check that owns it, and one loader
+    (load_reask_sectors) for everything that asks the disc again.
+
+    The same logic makes this file its own authority: every unit the map
+    calls read was just hashed, so when none fails the old record is
+    disproved and goes. When there was no table to check against, the old
+    record is left alone - nothing was learnt about it.
+
+    Returns the failed runs written, [] when there were none.
+    """
+    riplog("content_hash", table=bool(got.get("table")),
+           reason=got.get("reason") or "", layers=got.get("layers"),
+           missing=got.get("missing") or [],
+           units=got.get("units"), checked=got.get("checked"),
+           matched=got.get("matched"), failed=got.get("failed"),
+           holes=got.get("holes"), unmapped=got.get("unmapped"),
+           failed_sectors=runs_sectors(got.get("failed_runs")),
+           tails=got.get("tails"), tail_sectors=got.get("tail_sectors"),
+           order=got.get("order"), lsb=got.get("lsb"), msb=got.get("msb"),
+           bus_encryption=bool(got.get("bus_encryption")),
+           aacs2=bool(got.get("aacs2")))
+    if got.get("bus_encryption"):
+        warn("The disc's content certificate sets the bus-encryption flag. "
+             "A raw image of this disc is only usable if LibreDrive was "
+             "active for every read.")
+    if not got.get("table"):
+        info(f"No content hash check: {got.get('reason') or 'no table'}.")
+        return []
+    checked, matched = got.get("checked") or 0, got.get("matched") or 0
+    failed = got.get("failed") or 0
+    runs = got.get("failed_runs") or []
+    mb = runs_sectors(runs) * SectorReader.SECTOR / 1e6
+    if not got.get("units"):
+        info("No hash unit in the disc's content hash table lies in the "
+             "film.")
+    elif not checked:
+        info(f"No hash unit of the film was checked: all "
+             f"{got.get('holes') or 0:,} include sectors the map does not "
+             f"call read.")
+    elif not failed:
+        ok(f"All {checked:,} hash units of film the map calls read match "
+           f"the disc's own content hash table.")
+    elif not matched:
+        err(f"None of {checked:,} hash units of film the map calls read "
+            f"match the disc's own content hash table - {mb:.2f} MB.")
+    else:
+        warn(f"{matched:,} of {checked:,} hash units match the disc's own "
+             f"content hash table; {failed:,} unit(s), {mb:.2f} MB, that "
+             f"the map calls read do not.")
+    if got.get("holes") and checked:
+        info(f"  {got['holes']:,} unit(s) not checked: they include sectors "
+             f"the map does not call read.")
+    if got.get("missing"):
+        info(f"  {', '.join(got['missing'])} not in this image; that "
+             f"layer's units are unchecked.")
+    if got.get("unparsed"):
+        info(f"  {', '.join(got['unparsed'])} does not parse; that layer's "
+             f"units are unchecked.")
+    if got.get("unmapped"):
+        info(f"  {got['unmapped']:,} unit(s) the table names could not be "
+             f"placed in their clip and are unchecked.")
+    if checked and got.get("order") == "msb":
+        info(f"  Matched on the FIRST 8 bytes of each digest, not the last: "
+             f"{got.get('msb'):,} against {got.get('lsb'):,}.")
+    side = cht_sidecar_path(iso)
+    if got.get("aacs2") and checked and not matched:
+        # NOT RECORDED. The AACS 2 table's hash is one outside description
+        # that no disc here has confirmed (see parse_content_cert), and
+        # "every unit fails" is also what a wrong guess about it looks like.
+        # A whole film sent back to the drive on a guess costs hours.
+        info("  Not recorded for a re-read: the AACS 2 table format is "
+             "unconfirmed here.")
+        return []
+    try:
+        if not runs:
+            side.unlink(missing_ok=True)
+            return []
+        side.write_text(json.dumps(
+            {"note": "Hash units of the film whose bytes do not match the "
+                     "disc's own AACS content hash table, in ground the map "
+                     "calls read. Sectors, not bytes. Re-ask for them with "
+                     "--reread-undecryptable.",
+             "unit_sectors": CHT_UNIT_SECTORS, "checked": checked,
+             "matched": matched, "failed": failed,
+             "order": got.get("order"),
+             "sectors": [[a, c] for a, c in runs]},
+            indent=2), encoding="utf-8", newline=chr(10))
+        info(f"  Written to {side.name}. `discripper retry` asks the disc for "
+             f"exactly these sectors again.")
+    except OSError as e:
+        warn(f"could not write {side.name}: {e}")
+    return runs
+
+
+def plan_stream_runs(plan):
+    """[(lba, count)] the film's streams occupy, straight from its extents.
+
+    NOT image_stream_spans, which starts each extent at its first aligned-unit
+    boundary and drops the partial unit at its end: a hash unit that crosses
+    from one extent into the next owns exactly those sectors, and would fall
+    outside the film.
+    """
+    return merge_runs([(u[0], u[1]) for u in (plan or {}).get("units") or ()
+                       if len(u) >= 2 and u[1] > 0])
 
 
 # WHAT A REAL DECODER SAYS IS WRONG, not what a sync byte says. These are
@@ -33100,7 +37190,10 @@ def place_libmmbd(ffmpeg=None):
     try:
         if not src.exists():
             return None
-        if dest.exists() and dest.stat().st_size == src.stat().st_size:
+        # THE BYTES, not the size: MakeMKV 1.18.4's and 2.0.0's are both
+        # 45,056 bytes and differ, so a size check kept the old one beside
+        # ffmpeg after an update. 45 KB a side is nothing to read.
+        if dest.exists() and dest.read_bytes() == src.read_bytes():
             return dest
         shutil.copyfile(src, dest)
         return dest
@@ -33171,7 +37264,7 @@ def mux_delta_us(v, drop_subs, probe):
     3. Neither -> finite. Nothing sparse to wait for, so unlimited buffering
        would be memory spent for nothing.
     """
-    encoding_audio = str((v or {}).get("acodec") or "copy").lower() != "copy"
+    encoding_audio = audio_codec(v) != "copy"
     subs_here = (not drop_subs) and any(
         st.get("codec_type") == "subtitle"
         for st in ((probe or {}).get("streams") or []))
@@ -33383,8 +37476,7 @@ def drop_bolted_packets(ffmpeg, ffprobe, piece, held, slack=PIECE_TS_SLACK_S):
     fixed = tmp.exists() and (tmp.stat().st_size >= EMPTY_MUX_BYTES)
     now = media_duration(ffprobe, tmp) if fixed else 0.0
     if rc != 0 or not fixed or not now or now > limit:
-        for line in [ln for ln in (out or "").splitlines() if ln.strip()][-6:]:
-            log("    ffmpeg: " + line)
+        log_ffmpeg_tail(out, 6)
         warn(f"  that did not work - {piece.name} is being used as it is. "
              f"The join will say so if it matters.")
         try:
@@ -33427,7 +37519,7 @@ def keep_failed_piece(out, allow_short):
 
 
 def ffmpeg_bluray_remux(source, out, settings=None, playlist=None,
-                        langs=True, start=0.0, duration=0.0, copyts=False,
+                        langs=True, start=0.0, duration=0.0,
                         allow_short=False, total_s=0.0, start_byte=0,
                         progress_out=None):
     """Mux a Blu-ray with ffmpeg when MakeMKV reads it but will not write it.
@@ -33724,12 +37816,7 @@ def ffmpeg_bluray_remux(source, out, settings=None, playlist=None,
         # by construction. BOUNDED, not 0 - see MUX_INTERLEAVE_US for what
         # 0 cost here.
         cmd += ["-max_interleave_delta", str(MUX_INTERLEAVE_US)]
-    if copyts:
-        # A later segment keeps the timestamps it had on the disc, so the
-        # pieces still line up when they are joined.
-        cmd += ["-copyts"]
-    else:
-        cmd += ["-avoid_negative_ts", "make_zero"]
+    cmd += ["-avoid_negative_ts", "make_zero"]
     if duration:
         cmd += ["-t", f"{float(duration):.3f}"]
     cmd += meta
@@ -33765,8 +37852,7 @@ def ffmpeg_bluray_remux(source, out, settings=None, playlist=None,
         # failure left one line saying it had failed and no evidence. Having to
         # reproduce it by hand afterwards is not a substitute for writing down
         # what happened the first time.
-        for line in [ln for ln in (fout or "").splitlines() if ln.strip()][-15:]:
-            log("    ffmpeg: " + line)
+        log_ffmpeg_tail(fout)
         said = [ln.strip() for ln in (fout or "").splitlines()
                 if any(w in ln.lower() for w in
                        ("error", "invalid", "failed", "could not", "no such",
@@ -35151,19 +39237,10 @@ def mux_around_damage(source, out, settings=None, playlist=None,
                   # BOUNDED. Joining Gladiator's pieces with 0 - unlimited -
                   # took ffmpeg to 10 GB resident with 3.7 GB left.
                   "-max_interleave_delta", str(MUX_INTERLEAVE_US), str(out)])
-        conv = Progress(f"writing {out.name}"[:44], settings=settings,
-                        show_header=False, use_job_total=False, cues=False)
-        conv.header()
-        try:
-            rc, fout = run(cmd, mode="stream",
-                           parser=ffmpeg_time_parser(
-                               conv, expect_seconds or at or 1.0))
-        finally:
-            conv.done()
+        rc, fout = run_ffmpeg_with_bar(cmd, f"writing {out.name}", settings,
+                                       expect_seconds or at)
         if rc != 0 or not out.exists():
-            for line in [ln for ln in (fout or "").splitlines()
-                         if ln.strip()][-15:]:
-                log("    ffmpeg: " + line)
+            log_ffmpeg_tail(fout)
             err("The pieces would not join.")
             return None
         # The film in it, not what the container claims. A joined file whose
@@ -35789,7 +39866,7 @@ def feed_backup_into_map(backup_dir, out_base, label, settings=None):
         iso, mapf = work / f"{stem}.iso", work / f"{stem}.map"
         if not (iso.exists() and mapf.exists()):
             return {}
-        plan_f = work / f"{stem}.feature.json"
+        plan_f = feature_plan_path(iso)
         if not plan_f.exists():
             return {}
         plan = json.loads(plan_f.read_text(encoding="utf-8"))
@@ -36108,6 +40185,7 @@ def duplicate_sector_rate(path, at=0, window=1 << 25, sector=2048):
 # band really was partly replayed - it is adjacent to one that was - and
 # whether 5% should move. It is left where it is because moving a threshold on
 # one observation is how the last three wrong priors got in.
+# DRIVE-TUNED(BU40N) FABRICATION_RATE: LG Jamless Play bands 9.3-86.7% duplicated, honest ones 0.0-2.56% -> duplicate rate on bands this drive struggled with, and whether it replays at all. See DRIVE-TUNING.md.
 FABRICATION_RATE = 0.05
 
 
@@ -36508,19 +40586,6 @@ def film_gap_report(stream_path, runtime_s=0, unit=1 << 20):
 # stays broken, the reader stops there cleanly, and mux_around_damage reads
 # around it for the price of a couple of seconds of film.
 BRIDGE_MAX_RUN = 8 << 20
-
-
-def film_gap_bytes(path, unit=1 << 20):
-    """(bytes present, bytes total) for a recovered stream.
-
-    Same measurement film_gap_report prints, returned rather than narrated, so
-    a caller can decide whether the file is worth repairing at all instead of
-    parsing its own log.
-    """
-    p = Path(path)
-    size = p.stat().st_size
-    missing = sum(b - a for a, b in zero_runs(p, unit))
-    return size - missing, size
 
 
 def _open_rw_detaching(p):
@@ -37430,7 +41495,7 @@ def java_works(path):
     return rc == 0 or "version" in (out or "").lower()
 
 
-def ensure_makemkv_java(settings=None, install=True, quiet=False):
+def ensure_makemkv_java(settings=None, install=True):
     """Make sure makemkvcon has a working JRE. Returns (path, where) or (None, None).
 
     WHY THIS IS PART OF INSTALLING THE ENGINES, and not a footnote.
@@ -37461,46 +41526,41 @@ def ensure_makemkv_java(settings=None, install=True, quiet=False):
             # will not use.
             if point_makemkv_at_java(got):
                 where = "configured"
-                if not quiet:
-                    ok(f"Pointed MakeMKV at the {where} Java runtime at {got}.")
-            elif not quiet:
+                ok(f"Pointed MakeMKV at the {where} Java runtime at {got}.")
+            else:
                 warn(f"There is a Java runtime at {got} but app_Java could not "
                      f"be written, so MakeMKV will go on looking in the "
                      f"registry for one.")
-        elif not quiet:
+        else:
             ok(f"Blu-ray Java: MakeMKV is pointed at {got}.")
         return got, where
-    if got and not quiet:
+    if got:
         warn(f"{got} is on this machine but will not run, so it is no use to "
              f"MakeMKV. Looking for another.")
     if not install:
         return None, None
-    if not quiet:
-        say("")
-        warn("No working Java runtime, and MakeMKV needs one to resolve which "
-             "playlist is the film on a protected disc.")
-        info("Without it the disc still opens and every decoy playlist is "
-             "simply present, indistinguishable by size or length - so the "
-             "choice becomes a coin toss. Measured on one disc: 35 unnamed "
-             "titles and 12.66 GB read and thrown away, twice.")
+    say("")
+    warn("No working Java runtime, and MakeMKV needs one to resolve which "
+         "playlist is the film on a protected disc.")
+    info("Without it the disc still opens and every decoy playlist is "
+         "simply present, indistinguishable by size or length - so the "
+         "choice becomes a coin toss. Measured on one disc: 35 unnamed "
+         "titles and 12.66 GB read and thrown away, twice.")
     if shutil.which("winget") is None:
-        if not quiet:
-            info("winget is not here to install one. Any JRE newer than 1.5 "
-                 "works and nothing needs installing system-wide: unzip one "
-                 "into tools/jre and it is picked up automatically. See "
-                 "http://www.makemkv.com/bdjava/")
+        info("winget is not here to install one. Any JRE newer than 1.5 "
+             "works and nothing needs installing system-wide: unzip one "
+             "into tools/jre and it is picked up automatically. See "
+             "http://www.makemkv.com/bdjava/")
         return None, None
     if not _winget_install(JAVA_WINGET_PKG, "a Java runtime (for Blu-ray Java)"):
         return None, None
     got = system_java()
     if not got or not java_works(got):
-        if not quiet:
-            warn("A Java runtime was installed but cannot be found or will not "
-                 "run yet. A new terminal usually fixes the finding part.")
+        warn("A Java runtime was installed but cannot be found or will not "
+             "run yet. A new terminal usually fixes the finding part.")
         return None, None
     if point_makemkv_at_java(got):
-        if not quiet:
-            ok(f"MakeMKV is now pointed at {got}.")
+        ok(f"MakeMKV is now pointed at {got}.")
         return got, "configured"
     return got, "system"
 
@@ -37543,17 +41603,30 @@ def makemkv_current_key():
     return None
 
 
+MAKEMKV_KEY_TIMEOUT = 180
+
+
 def makemkv_key_status(settings):
     """Ask makemkvcon whether its registration is valid. Returns dict with
     'state' in ok | expired | missing | unknown, plus a human message."""
     exe = find_tool("makemkvcon", settings)
     st = {"state": "unknown", "message": "", "key": makemkv_current_key(),
-          "exe": exe}
+          "exe": exe, "refuses": False}
     if not exe:
         st["message"] = "MakeMKV is not installed."
         return st
+    # BOUNDED. Found in review 23 Nov: the auto-rip asks this before every
+    # disc, and on a drive that has stopped answering the listing waits on
+    # it - so the run stopped here, with nothing said, until a Stop. Killed,
+    # it is "unknown", which ensure_makemkv_key lets through to the rip.
     rc, out = mm_run([exe, "-r", "--cache=1", "info", "disc:9999"],
-                     mode="capture", ignore_rc=True, readonly=True)
+                     mode="capture", ignore_rc=True, readonly=True,
+                     timeout=MAKEMKV_KEY_TIMEOUT)
+    if rc == 124:
+        st["message"] = (f"MakeMKV did not list the drives in "
+                         f"{MAKEMKV_KEY_TIMEOUT} s, so the key could not be "
+                         f"checked.")
+        return st
     text = out.lower()
     # MakeMKV reports registration problems as MSG lines; match the wording
     # loosely so a future rephrasing degrades to 'unknown', never a false OK
@@ -37561,6 +41634,15 @@ def makemkv_key_status(settings):
         low = line.lower()
         if "msg:" not in low:
             continue
+        # A BUILD PAST ITS DATE, which is not the key and not only Blu-ray:
+        # see ensure_makemkv_key. It runs nothing at all until a key it
+        # accepts is registered.
+        if low.startswith("msg:5021,") or "version is too old" in low:
+            st["state"] = "expired"
+            st["refuses"] = True
+            m = re.search(r'"([^"]*)"', line)
+            st["message"] = m.group(1).strip() if m else line
+            return st
         if "expired" in low or "evaluation period has expired" in low:
             st["state"] = "expired"
             st["message"] = line.split(",", 3)[-1].strip('"')
@@ -37583,13 +41665,52 @@ def makemkv_key_status(settings):
 
 
 def makemkv_register(settings, key):
-    """Apply a key to MakeMKV on this machine."""
+    """Apply a key to MakeMKV on this machine.
+
+    ON WINDOWS BY WRITING IT WHERE MAKEMKV READS IT. MEASURED 22 Nov:
+    `makemkvcon reg KEY` (1.18.4) answered "Key not found or invalid" for
+    the current beta key, and the same key entered in MakeMKV's own window
+    landed in HKCU\\Software\\MakeMKV as app_Key, a string, and ran the
+    build again. Whether MakeMKV takes it is then asked of MakeMKV.
+    """
     exe = find_tool("makemkvcon", settings)
     if not exe:
         err("MakeMKV is not installed - run setup first.")
         return False
     key = key.strip().strip('"')
     if not key:
+        return False
+    if os.name == "nt":
+        import winreg
+        try:
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, MAKEMKV_REG, 0,
+                                    winreg.KEY_QUERY_VALUE
+                                    | winreg.KEY_SET_VALUE) as k:
+                try:
+                    prev = winreg.QueryValueEx(k, "app_Key")[0]
+                except OSError:
+                    prev = None
+                winreg.SetValueEx(k, "app_Key", 0, winreg.REG_SZ, key)
+        except OSError as e:
+            err(f"Could not store the key where MakeMKV reads it: {e}")
+            return False
+        st = makemkv_key_status(settings)
+        if st["state"] == "ok":
+            ok("Key registered with MakeMKV.")
+            return True
+        # What was there goes back: a mistyped key must not cost a working
+        # one.
+        try:
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, MAKEMKV_REG, 0,
+                                    winreg.KEY_SET_VALUE) as k:
+                if prev is None:
+                    winreg.DeleteValue(k, "app_Key")
+                else:
+                    winreg.SetValueEx(k, "app_Key", 0, winreg.REG_SZ, prev)
+        except OSError:
+            pass
+        err("MakeMKV did not accept the key"
+            + (f": {st['message']}" if st["message"] else "."))
         return False
     rc, out = run([exe, "reg", key], mode="capture", ignore_rc=True)
     stored = makemkv_current_key()
@@ -37686,12 +41807,26 @@ def cmd_makemkv_key(settings, key=None, fetch=False, save=True):
 
 
 def ensure_makemkv_key(settings, disc_type):
-    """Before a Blu-ray rip, make sure a key is in place; auto-apply the saved
-    one if MakeMKV on this machine has none."""
-    if disc_type != "bluray":
+    """Before a DVD or Blu-ray rip, make sure MakeMKV will do it, applying a
+    key when it needs one. False only when MakeMKV will not run at all.
+
+    MEASURED 22 Nov: a MakeMKV build past its date (1.18.4, with 2.0.0 out)
+    answers every command with MSG 5021 - "This application version is too
+    old ... or enter a registration key to continue using the current
+    version" - and lists no drives. A rip read that as "MakeMKV does not see
+    drive D:", and an unattended run retried it and started the salvage
+    ladder on a disc with nothing wrong with it. The current free beta key,
+    registered, ran the same build again - so unattended, with nobody to ask,
+    the saved key is tried and then the published one.
+    """
+    if disc_type not in ("dvd", "bluray"):
         return True
     st = makemkv_key_status(settings)
     if st["state"] == "ok":
+        return True
+    # An expired KEY costs Blu-ray decryption only; a build past its date
+    # runs nothing, DVDs included.
+    if disc_type == "dvd" and not st["refuses"]:
         return True
     saved = sget(settings, "general.makemkv_key", "")
     if saved and st["state"] == "missing" and not st["key"]:
@@ -37700,11 +41835,38 @@ def ensure_makemkv_key(settings, disc_type):
         if makemkv_register(settings, saved):
             return True
     if st["state"] == "expired":
-        warn("MakeMKV's key has expired - Blu-ray (AACS) decryption will fail. "
-             "DVDs are unaffected.")
-        if not ASSUME_YES and ask_yn("Update the key now?", True):
+        if st["refuses"]:
+            warn(f"MakeMKV will not run: {st['message']}")
+        else:
+            warn("MakeMKV's key has expired - Blu-ray (AACS) decryption will "
+                 "fail. DVDs are unaffected.")
+        if ASSUME_YES:
+            tried = {st["key"]}
+            if saved and saved not in tried:
+                info("Applying the key saved in your DiscRipper config...")
+                tried.add(saved)
+                if makemkv_register(settings, saved):
+                    return True
+            info(f"Reading {MAKEMKV_FORUM_KEY_URL}")
+            key = fetch_beta_key()
+            # Registered and not saved to the config: these settings are a
+            # run's own copy, overrides and all, and are not the file's.
+            if key and key not in tried:
+                if makemkv_register(settings, key):
+                    return True
+            elif key:
+                info("That is the key already registered.")
+        elif ask_yn("Update the key now?", True):
             cmd_makemkv_key(settings)
-            return makemkv_key_status(settings)["state"] == "ok"
+            st = makemkv_key_status(settings)
+            if st["state"] == "ok":
+                return True
+        if st["refuses"]:
+            err("MakeMKV will not run, so nothing can be ripped until it does: "
+                "register a current key (rip.cmd key, or Help > Register in "
+                "MakeMKV), or install the newest MakeMKV from "
+                "https://www.makemkv.com/download/ and run 'rip.cmd bundle'.")
+            return False
     return True
 
 
@@ -37779,7 +41941,8 @@ def cmd_bundle(settings):
             "  uninstalls, or license changes on this machine can't break your\n"
             "  workflow - and the folder becomes portable to any Windows PC.\n", C.DIM))
     results = {}
-    for name in ("ffmpeg", "ffprobe", "cyanrip", "makemkvcon", "handbrake"):
+    for name in ("ffmpeg", "ffprobe", "cyanrip", "makemkvcon", "handbrake",
+                 "tsmuxer"):
         results[name] = _bundle_engine(name, settings)
     say("")
     _bundle_python()
@@ -37823,6 +41986,2642 @@ def cmd_bundle(settings):
                        True):
             cmd_makemkv_key(settings)
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Burning a Blu-ray from files
+# ---------------------------------------------------------------------------
+#
+# THE OTHER DIRECTION. Everything above takes a disc and makes a file; this
+# takes a file and makes a disc that a living-room player will play. Three
+# engines, none of them new in kind: ffmpeg changes whatever a player cannot
+# read, tsMuxeR lays the result out as a Blu-ray (the BDMV folders, the clip
+# and playlist files and a UDF 2.50 image, the same filesystem the salvage
+# reads off pressed discs), and Windows' own burner - IMAPI2, the engine
+# Explorer uses - writes the image. Nothing is installed for the last one.
+#
+# THE FILE IS ONLY EVER READ. Every ffmpeg and tsMuxeR call names it as an
+# input and writes into a work folder under burn.out_dir, and cmd_burn refuses
+# a work folder or an image path that is the file or sits beside it under the
+# same name. A remux that writes over its own input has happened in this
+# project twice (see cmd_remux and cmd_join); a burn that did it would lose the
+# film it was asked to copy.
+#
+# WHAT A PLAYER TAKES is narrower than what an MKV can hold. The rules below
+# are the formats, not preferences, and each one is what the format allows to
+# be COPIED; anything else is converted to the nearest thing that is allowed:
+#
+#   Blu-ray, every player     H.264 (High or Main, level 4.1 at most), VC-1
+#                             or MPEG-2, at 1920x1080 or 1440x1080 (23.976 or
+#                             24p, 50i, 59.94i), 1280x720 (23.976, 24, 50 or
+#                             59.94p), 720x480i or 720x576i. 8-bit BT.709.
+#                             40 Mb/s of video into a 30 Mbit buffer, 48 Mb/s
+#                             altogether.
+#   Ultra HD Blu-ray, 4K      HEVC Main 10, 3840x2160 or 1920x1080,
+#   players only              progressive, HDR10 or SDR. 100 Mb/s of video.
+#   Audio, either kind        LPCM, Dolby Digital, DTS - including every
+#                             DTS-HD, which carries a DTS core every player
+#                             decodes. Dolby TrueHD and Dolby Digital Plus
+#                             only with an AC-3 core interleaved, which an MKV
+#                             never has.
+#   Subtitles                 PGS. Text subtitles are drawn into PGS by
+#                             tsMuxeR; DVD bitmaps have nowhere to go.
+#
+# A 4K FILM HAS TWO HONEST DISCS. Kept 4K it is an Ultra HD Blu-ray, which only
+# a 4K player reads at all; a standard player cannot play one at any quality.
+# Brought down to 1080p - and tone-mapped to SDR when it is HDR - it plays on
+# every Blu-ray player there is, 4K ones included. burn.format picks; "auto"
+# keeps the 4K and says so in the plan, because which player is in the living
+# room is the one thing this program cannot find out.
+
+TSMUXER_VERSION = "2.7.0"
+TSMUXER_URL = ("https://github.com/justdan96/tsMuxer/releases/download/"
+               f"{TSMUXER_VERSION}/tsMuxer-{TSMUXER_VERSION}-win64.zip")
+# PINNED, and checked before anything is unpacked. The cyanrip download takes
+# whatever the newest release is; this is the one engine here that writes a
+# disc a person keeps, so the build that was read and tested is the build that
+# is installed. Measured 27 Oct from the release asset itself.
+TSMUXER_SHA256 = ("e3cf117d2c6f01332188123641c63fe38ab9731ae7aa23645f6f9a261"
+                  "a7a301c")
+
+# (key, what it is called, sectors). The sector counts are the user-data
+# capacities of blank BD-R media - what a drive reports for an unformatted
+# blank of each kind - and they are what the plan aims at when no blank is in
+# the drive to be asked. A blank that IS in the drive is asked, and its own
+# figure wins: a BD-R formatted with spare areas holds less.
+BURN_DISCS = (
+    ("25", "BD-R 25 GB, one layer", 12_219_392),
+    ("50", "BD-R DL 50 GB, two layers", 24_438_784),
+    ("100", "BD-R XL 100 GB, three layers", 48_878_592),
+    ("128", "BD-R XL 128 GB, four layers", 62_500_864),
+)
+BURN_FORMATS = ("auto", "bd", "uhd")
+BURN_FORMAT_NAMES = (("bd", "Blu-ray"), ("uhd", "Ultra HD Blu-ray"))
+CODEC_SHOWN = (("h264", "H.264"), ("hevc", "HEVC"))
+
+# The standard rates, by the name a plan prints. 0.05% tells 23.976 from 24,
+# which are 0.1% apart, and still forgives a container's averaged rate.
+BURN_RATES = (
+    ("23.976", Fraction(24000, 1001)), ("24", Fraction(24)),
+    ("25", Fraction(25)), ("29.97", Fraction(30000, 1001)),
+    ("50", Fraction(50)), ("59.94", Fraction(60000, 1001)),
+)
+
+# What each kind of disc lets a video stream be, copied untouched:
+# (frame, scan, rates). "p" is progressive, "i" interlaced.
+BD_COPY_FRAMES = (
+    ((1920, 1080), "p", ("23.976", "24")),
+    ((1920, 1080), "i", ("25", "29.97")),
+    ((1440, 1080), "p", ("23.976", "24")),
+    ((1440, 1080), "i", ("25", "29.97")),
+    ((1280, 720), "p", ("23.976", "24", "50", "59.94")),
+    ((720, 480), "i", ("29.97",)),
+    ((720, 576), "i", ("25",)),
+)
+UHD_COPY_FRAMES = (
+    ((3840, 2160), "p", ("23.976", "24", "25", "50", "59.94")),
+    ((1920, 1080), "p", ("23.976", "24", "25", "50", "59.94")),
+)
+
+# THE DECODER'S BUFFER, which is what "40 Mb/s" means. A one-second window is
+# the wrong test and it was measured to be: Pride and Prejudice's own Blu-ray
+# video - a stream that plays on every player - carries 42.8 Mb/s in its
+# busiest second, because a 30 Mbit buffer is there to absorb exactly that.
+# The check is the buffer itself (see vbv_underflows): filled at the rate,
+# drained by each frame at its decode time, and a stream fails only when a
+# frame arrives that the buffer cannot hold.
+BD_VIDEO_MAX_BPS = 40_000_000
+BD_VIDEO_BUFFER_BITS = 30_000_000
+BD_SYSTEM_BPS = 48_000_000
+# HEVC Main 10 at level 5.1, high tier, buffers 160 Mbit; Ultra HD Blu-ray
+# caps the video at 100 Mb/s. The whole stream may read at 82, 108 or 128 Mb/s
+# by disc size - a two-layer disc spins slower than a three-layer one.
+UHD_VIDEO_MAX_BPS = 100_000_000
+UHD_VIDEO_BUFFER_BITS = 160_000_000
+
+# THE MUX'S OWN BYTES, on top of the streams. A Blu-ray stream is 192-byte
+# packets of which 184 carry payload, plus a PES header per frame, the
+# half-empty packet that ends each one, the clock and table packets, and the
+# filesystem. The factor and the per-second figure are budgeted from that
+# arithmetic rather than measured, which is why nothing is ever burned on the
+# estimate: the image tsMuxeR writes is weighed against the disc before a
+# sector is written, and an image that comes out bigger is re-planned from
+# its real size.
+BURN_TS_FACTOR = 192.0 / 184.0 + 0.006
+# And of the read rate, which counts the 188-byte packets the 192 wrap -
+# the 4-byte arrival stamp is outside it - with the same PES allowance and
+# the same clock and table packets a second: about 3% of it is the mux's,
+# 1.5 Mb/s of a Blu-ray's 48 and 3.7 of the 128 a three-layer Ultra HD disc
+# reads. MEASURED 27 Oct on three minutes of the Fellowship's own 50 GB
+# Blu-ray encode with its DTS-HD MA and AC-3: 33.44 Mb/s of streams came
+# out of tsMuxeR as 34.50 of packets, and this says 34.62. It replaced a
+# flat 2 Mb/s, which was short of the mux on every Ultra HD disc.
+BURN_RATE_FACTOR = 188.0 / 184.0 + 0.006
+BURN_TS_PER_SECOND = 32_000
+BURN_FIXED_BYTES = 64 << 20
+# Left unused on every disc. An encoder told a bitrate lands within 1.5% of
+# it - measured 27 Oct, hevc_nvenc 71.07 for 70 Mb/s on a minute of 4K and
+# h264_nvenc 29.88 for 30 - so this plus the 2% the target is shaved by is
+# room for the miss, not slack.
+BURN_SAFETY = 0.01
+BURN_ENCODER_SHORTFALL = 0.98
+
+# Where a plan stops being worth burning (refused, "use a bigger disc"), and
+# where it is worth a warning. 1080p MEASURED 27 Oct: VMAF of the burn's own
+# h264_nvenc encode against the film's frames, three 20 s passages each,
+# picture only, frames paired by number:
+#
+#                     3 Mb/s    5      8      12     18     25
+#   Pride Prejudice   83.3     86.7   89.8   92.9   95.4          mean
+#   (16 mm, grainy)   78.0     82.8   87.2   91.4   93.7          worst
+#   Fellowship 1080p                  95.7   96.9   97.7   98.2   mean
+#   (clean master)                    94.9   95.6   96.2   96.6   worst
+#
+# The owner's "indistinguishable" sits near VMAF 90 (see MODES). The grainy
+# film's worst passage crosses it at about 10.7 Mb/s, so below 10 is the
+# warning; below 5 even its average is under 87, and that is the refusal.
+# 720p is scaled from those by pixel count (0.44 of 1080p) - DERIVED, not
+# measured.
+#
+# 4K, MEASURED the same way with VMAF's 4K model on the Fellowship's own
+# hevc_nvenc Ultra HD encode (15 s passages): 94.7 / 92.5 at 15 Mb/s,
+# 95.9 / 94.1 at 25, 96.7 / 95.2 at 35, 97.6 / 96.5 at 50 (mean / worst).
+# That is a clean master, and there is no grainy 4K film here to measure,
+# so the thresholds are DERIVED from the grainy 1080p one - four times the
+# pixels, at HEVC's efficiency over H.264 - and sit where the clean film is
+# well clear. They were 15 and 35 before the measurement, and 35 warned
+# about a 29.7 Mb/s Fellowship that measures about 96.
+BURN_FLOOR_BPS = (("1080", (5_000_000, 10_000_000)),
+                  ("720", (2_500_000, 5_000_000)),
+                  ("2160", (12_000_000, 25_000_000)))
+# What "auto" holds out for when the picture has to be encoded anyway: the
+# smallest disc on which it averages at least this much. Judgment too, at
+# about the rate a pressed disc spends on the same picture - a 1080p feature
+# off a retail Blu-ray averages 20-35 Mb/s and a 4K one 40-70. It was 60 for
+# 4K, and that sent The Return of the King to a four-layer blank to buy
+# 73 Mb/s over a three-layer one's 56.
+BURN_GOOD_BPS = (("2160", 45_000_000), ("1080", 25_000_000),
+                 ("720", 12_000_000))
+# HOW FAST A PICTURE ENCODES HERE, for the whole job, in frames a second.
+# MEASURED 27 Oct on the dremastered Fellowship, a 4K HEVC source, so the
+# decode is the expensive kind: h264_nvenc to 1080p 164 over the whole film,
+# hevc_nvenc to 4K 42.7 over the whole film; libx264 slow to 1080p 98 and
+# then 47 for its two passes; libx265 slow to 4K 3.5 for ONE pass, counted
+# twice, unmeasured beyond that. Another machine will differ. This is what
+# turns "it encodes on the processor" into a number somebody can decide on.
+BURN_ENCODE_FPS = ((("nvenc", "1080"), 164.0), (("nvenc", "2160"), 42.7),
+                   (("cpu", "1080"), 31.8), (("cpu", "2160"), 1.75))
+# How fast a write may go, in multiples of 1x Blu-ray. 0 lets the drive and
+# the blank decide, which is what they are built to do.
+BURN_SPEEDS = (0, 2, 4, 6, 8, 12)
+# 1x Blu-ray is 36 Mb/s of user data: 2,195 sectors a second, which is
+# imapi2.h's IMAPI_SECTORS_PER_SECOND_AT_1X_BD. IMAPI rounds a request to the
+# nearest speed the drive and blank support.
+BD_SECTORS_PER_SECOND_1X = 2195
+# A query of the burner is a question with an answer, not a read, but it does
+# go to the drive. Generous, so a drive spinning up a blank is not mistaken
+# for no drive. Not DRIVE_QUERY_TIMEOUT: that one is for Win32_CDROMDrive.
+BURNER_QUERY_TIMEOUT = 90
+# Tracks of these MKV codecs, by ffprobe's name, can be handed to tsMuxeR as
+# they are; the value is tsMuxeR's own codec name for the meta file.
+TSMUXER_CODECS = (
+    ("h264", "V_MPEG4/ISO/AVC"), ("hevc", "V_MPEGH/ISO/HEVC"),
+    ("vc1", "V_MS/VFW/WVC1"), ("mpeg2video", "V_MPEG-2"),
+    ("ac3", "A_AC3"), ("dts", "A_DTS"),
+    ("pcm_s16le", "A_LPCM"), ("pcm_s24le", "A_LPCM"),
+    ("pcm_s16be", "A_LPCM"), ("pcm_s24be", "A_LPCM"),
+    ("hdmv_pgs_subtitle", "S_HDMV/PGS"),
+)
+# The text formats ffmpeg can turn into SubRip, which tsMuxeR draws as PGS.
+TEXT_SUBTITLES = ("subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text")
+# Lossless audio that has to be decoded because the disc cannot carry it
+# as it is - into LPCM, which every player plays and which loses nothing.
+LOSSLESS_AUDIO = ("truehd", "mlp", "flac", "alac", "wavpack", "tta",
+                  "pcm_s32le", "pcm_s32be", "pcm_f32le", "pcm_f64le",
+                  "pcm_u8", "pcm_s8", "pcm_s16le", "pcm_s24le", "pcm_s16be",
+                  "pcm_s24be", "pcm_bluray", "pcm_dvd")
+LPCM_RATES = (48000, 96000, 192000)
+
+
+def burn_format_name(fmt):
+    return dict(BURN_FORMAT_NAMES).get(fmt, str(fmt))
+
+
+def burn_disc_named(key):
+    """(key, label, sectors) for "50", or None."""
+    for row in BURN_DISCS:
+        if row[0] == str(key):
+            return row
+    return None
+
+
+def burn_disc_for_sectors(sectors):
+    """The kind of blank that reports this many sectors: the nearest above."""
+    for row in BURN_DISCS:
+        if int(sectors) <= row[2]:
+            return row
+    return BURN_DISCS[-1]
+
+
+def _rate_fraction(text):
+    m = re.fullmatch(r"\s*(\d+)\s*/\s*(\d+)\s*", str(text or ""))
+    if m:
+        return Fraction(int(m.group(1)), int(m.group(2))) \
+            if int(m.group(2)) else None
+    try:
+        v = float(text)
+    except (TypeError, ValueError):
+        return None
+    return Fraction(v).limit_denominator(1001) if v > 0 else None
+
+
+def burn_rate_of(st):
+    """The standard rate this video runs at, by name ("23.976"), or None.
+
+    The average first, because Matroska's frame duration is what it states
+    for a constant-rate film; r_frame_rate second, because it is the codec's
+    own claim and is all an MPEG-2 stream with pulldown flags has.
+    """
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        f = _rate_fraction((st or {}).get(key))
+        if not f:
+            continue
+        for name, want in BURN_RATES:
+            if abs(float(f) - float(want)) / float(want) < 0.0005:
+                return name
+    return None
+
+
+def _rate_frac(name):
+    return dict(BURN_RATES).get(str(name))
+
+
+def _keyint(name):
+    """One second of frames: the longest GOP either format allows."""
+    f = _rate_frac(name) or Fraction(24)
+    return int(round(float(f)))
+
+
+def _is_interlaced(st):
+    return str((st or {}).get("field_order") or "").lower() in (
+        "tt", "bb", "tb", "bt")
+
+
+def burn_video_stream(probe):
+    """The film's picture: the first video stream that is not cover art."""
+    for st in (probe or {}).get("streams") or ():
+        if st.get("codec_type") != "video":
+            continue
+        if (st.get("disposition") or {}).get("attached_pic"):
+            continue
+        return st
+    return None
+
+
+def _dovi(st):
+    """The Dolby Vision configuration record ffprobe found, or {}."""
+    for sd in (st or {}).get("side_data_list") or ():
+        kind = str(sd.get("side_data_type") or "").lower()
+        if "dovi" in kind or "dolby vision" in kind:
+            return sd
+    return {}
+
+
+def burn_dynamic_range(st):
+    """"sdr", "hdr10", "hlg" or "dv5" - what the picture's colour is.
+
+    Dolby Vision is answered by what sits under it. Profiles 7 and 8.1 carry
+    an HDR10 picture with the Dolby layers on top, and that picture is what
+    every player without Dolby Vision shows. Profile 5 has no such picture:
+    its colour is in a form only a Dolby Vision decoder reads, and anything
+    else shows it green and purple.
+    """
+    dv = _dovi(st)
+    if dv:
+        try:
+            prof = int(dv.get("dv_profile"))
+        except (TypeError, ValueError):
+            prof = -1
+        try:
+            compat = int(dv.get("dv_bl_signal_compatibility_id"))
+        except (TypeError, ValueError):
+            compat = -1
+        if prof == 5 or (prof in (8,) and compat == 0):
+            return "dv5"
+    trc = str((st or {}).get("color_transfer") or "").lower()
+    if trc == "smpte2084":
+        return "hdr10"
+    if trc == "arib-std-b67":
+        return "hlg"
+    return "sdr"
+
+
+def burn_format_for(st, want="auto"):
+    """"bd" or "uhd". auto is Ultra HD for a 4K or HDR picture."""
+    want = str(want or "auto").lower()
+    if want in ("bd", "uhd"):
+        return want
+    if not st:
+        return "bd"
+    try:
+        w, h = int(st.get("width") or 0), int(st.get("height") or 0)
+    except (TypeError, ValueError):
+        w = h = 0
+    if w > 1920 or h > 1080 or burn_dynamic_range(st) in ("hdr10", "hlg"):
+        return "uhd"
+    return "bd"
+
+
+def _frame_matches(st, frame):
+    try:
+        return (int(st.get("width") or 0), int(st.get("height") or 0)) \
+            == tuple(frame)
+    except (TypeError, ValueError):
+        return False
+
+
+def _sar_ok(st, frame):
+    """Is the pixel shape one this frame size is allowed?"""
+    sar = _sar_of(st)
+    w, h = frame
+    if (w, h) in ((1920, 1080), (1280, 720), (3840, 2160)):
+        return sar[0] == sar[1]
+    if (w, h) == (1440, 1080):
+        return sar[0] * 3 == sar[1] * 4
+    # Standard definition is 4:3 or 16:9 on screen, whatever the pixels are.
+    dar = (w * sar[0] / float(sar[1] or 1)) / float(h or 1)
+    return abs(dar - 4 / 3.0) < 0.03 or abs(dar - 16 / 9.0) < 0.03
+
+
+def burn_video_copy_refusal(st, fmt, rate):
+    """Why this picture cannot go onto that disc as it is, or "".
+
+    Every reason is the format's, and the first one found is the one given;
+    the plan converts whenever there is any.
+    """
+    if not st:
+        return "there is no picture"
+    codec = str(st.get("codec_name") or "")
+    prof = str(st.get("profile") or "")
+    pix = str(st.get("pix_fmt") or "")
+    try:
+        level = int(st.get("level") or 0)
+    except (TypeError, ValueError):
+        level = 0
+    scan = "i" if _is_interlaced(st) else "p"
+    if fmt == "uhd":
+        if codec != "hevc":
+            return f"Ultra HD Blu-ray carries HEVC, and this is {codec}"
+        if prof != "Main 10" or pix != "yuv420p10le":
+            return (f"Ultra HD Blu-ray carries HEVC Main 10, and this is "
+                    f"{prof or 'an unnamed profile'} ({pix})")
+        if level > 153:
+            return (f"HEVC level {level / 30.0:g} is above the 5.1 the disc "
+                    f"allows")
+        dr = burn_dynamic_range(st)
+        if dr == "hlg":
+            return "HLG is not one of the disc's colour formats"
+        table = UHD_COPY_FRAMES
+    else:
+        if is_hdr(st):
+            return "a Blu-ray is SDR, and this picture is HDR"
+        if codec == "h264":
+            if prof not in ("High", "Main"):
+                return (f"Blu-ray carries H.264 High or Main, and this is "
+                        f"{prof}")
+            if pix != "yuv420p":
+                return f"Blu-ray carries 8-bit 4:2:0, and this is {pix}"
+            if level > 41:
+                return (f"H.264 level {level / 10.0:g} is above the 4.1 the "
+                        f"disc allows")
+        elif codec == "vc1":
+            if prof != "Advanced":
+                return f"Blu-ray carries VC-1 Advanced, and this is {prof}"
+        elif codec == "mpeg2video":
+            if pix != "yuv420p":
+                return f"Blu-ray carries 8-bit 4:2:0, and this is {pix}"
+            # A DVD's picture: always coded as an interlaced sequence, which
+            # is what 480i and 576i are, whether the frames inside are film
+            # with pulldown flags or video. Its own rate is either.
+            if _frame_matches(st, (720, 480)) and rate in ("23.976", "29.97"):
+                return "" if _sar_ok(st, (720, 480)) else \
+                    "the pixel shape is not 4:3 or 16:9"
+            if _frame_matches(st, (720, 576)) and rate == "25":
+                return "" if _sar_ok(st, (720, 576)) else \
+                    "the pixel shape is not 4:3 or 16:9"
+        else:
+            return f"Blu-ray has no place for {codec or 'this'} video"
+        table = BD_COPY_FRAMES
+    if rate is None:
+        return "its frame rate is not one a disc can carry"
+    for frame, want_scan, rates in table:
+        if _frame_matches(st, frame) and scan == want_scan and rate in rates:
+            if not _sar_ok(st, frame):
+                return "the pixel shape is not one the disc allows"
+            return ""
+    return (f"{st.get('width')}x{st.get('height')} at {rate}"
+            f"{'i' if scan == 'i' else 'p'} is not a shape the disc allows")
+
+
+def burn_encode_shape(st, fmt, rate):
+    """(frame, scan, rate out, how) for a picture that has to be encoded, or
+    (None, reason).
+
+    scan is "p", "i" (interlaced, kept as fields) or "fake" (progressive
+    frames carried as fields, which is how a disc holds 1080 lines at 25 or
+    29.97). how is "" or a filter that changes the rate: "double" shows each
+    frame twice, "bwdif" makes each field a frame.
+    """
+    try:
+        w, h = int(st.get("width") or 0), int(st.get("height") or 0)
+    except (TypeError, ValueError):
+        return None, "the picture size cannot be read"
+    if rate is None:
+        return None, ("its frame rate is not one a disc can carry - "
+                      "23.976, 24, 25, 29.97, 50 or 59.94")
+    inter = _is_interlaced(st)
+    dbl = {"25": "50", "29.97": "59.94"}
+    if fmt == "uhd":
+        frame = (3840, 2160) if (w > 1920 or h > 1080) else (1920, 1080)
+        if inter and rate in dbl:
+            return (frame, "p", dbl[rate], "bwdif"), ""
+        if rate == "29.97":
+            return (frame, "p", "59.94", "double"), ""
+        return (frame, "p", rate, ""), ""
+    big = w > 1280 or h > 720
+    if inter:
+        if rate not in dbl:
+            return None, f"interlaced video at {rate} is not something to keep"
+        if h > 576:
+            return ((1920, 1080), "i", rate, ""), ""
+        if (w, h) in ((720, 480), (720, 576)) and \
+                (rate == "25") == (h == 576):
+            return ((w, h), "i", rate, ""), ""
+        return ((1280, 720), "p", dbl[rate], "bwdif"), ""
+    if rate in ("23.976", "24"):
+        return (((1920, 1080) if big else (1280, 720)), "p", rate, ""), ""
+    if rate in ("50", "59.94"):
+        return ((1280, 720), "p", rate, ""), ""
+    if big:
+        return ((1920, 1080), "fake", rate, ""), ""
+    return ((1280, 720), "p", dbl[rate], "double"), ""
+
+
+def burn_audio_plan(st):
+    """{"action": "copy" | "ac3" | "lpcm" | "drop", "why", ...} for one track.
+
+    Lossless that the disc cannot carry is decoded into LPCM, which loses
+    nothing and plays everywhere. Lossy that it cannot carry becomes Dolby
+    Digital at 640 kb/s - a second generation, at the highest rate the format
+    has - unless it has more channels than Dolby Digital's six, when it too
+    becomes LPCM rather than lose two speakers.
+    """
+    codec = str(st.get("codec_name") or "")
+    prof = str(st.get("profile") or "")
+    try:
+        ch = int(st.get("channels") or 0)
+    except (TypeError, ValueError):
+        ch = 0
+    try:
+        sr = int(st.get("sample_rate") or 0)
+    except (TypeError, ValueError):
+        sr = 0
+    try:
+        bps = int(st.get("bit_rate") or 0)
+    except (TypeError, ValueError):
+        bps = 0
+    try:
+        bits = int(st.get("bits_per_raw_sample") or 0)
+    except (TypeError, ValueError):
+        bits = 0
+    if ch <= 0:
+        return {"action": "drop", "why": "it has no channels"}
+    if codec == "ac3" and sr == 48000 and ch <= 6 and bps <= 640000:
+        return {"action": "copy", "why": ""}
+    if codec == "dts" and sr in (48000, 96000) and "Express" not in prof:
+        return {"action": "copy", "why": ""}
+    if codec in ("pcm_s16le", "pcm_s24le", "pcm_s16be", "pcm_s24be") \
+            and sr in LPCM_RATES and ch <= 8:
+        return {"action": "copy", "why": ""}
+    if codec in LOSSLESS_AUDIO or ch > 6:
+        depth = 16 if (codec in ("pcm_s16le", "pcm_s16be", "pcm_u8",
+                                 "pcm_s8", "pcm_dvd")
+                       or (0 < bits <= 16)
+                       or codec not in LOSSLESS_AUDIO) else 24
+        rate = sr if sr in LPCM_RATES else (
+            96000 if sr > 48000 and sr <= 96000 else
+            192000 if sr > 96000 else 48000)
+        if ch > 8:
+            return {"action": "drop",
+                    "why": f"{ch} channels is more than a disc carries"}
+        why = {"truehd": "Dolby TrueHD needs an AC-3 core a file never has",
+               "mlp": "MLP needs an AC-3 core a file never has"}.get(
+            codec, f"Blu-ray has no place for {codec}" if codec not in (
+                "pcm_s16le", "pcm_s24le", "pcm_s16be", "pcm_s24be")
+            else f"LPCM at {sr} Hz is not a rate the disc allows" if
+            sr not in LPCM_RATES else f"{ch} channels of {codec}")
+        if codec not in LOSSLESS_AUDIO:
+            why = (f"{codec} with {ch} channels is more than Dolby Digital "
+                   f"holds")
+        return {"action": "lpcm", "why": why, "bits": depth, "rate": rate,
+                "channels": ch}
+    kbps = 640 if ch > 2 else (448 if ch == 2 else 192)
+    why = {"eac3": "Dolby Digital Plus needs an AC-3 core a file never has",
+           "ac3": "Dolby Digital above 640 kb/s or off 48 kHz"
+           }.get(codec, f"Blu-ray has no place for {codec or 'this'} audio")
+    if codec == "dts":
+        why = ("DTS Express is not a main audio track" if "Express" in prof
+               else f"DTS at {sr} Hz is not a rate the disc allows")
+    return {"action": "ac3", "why": why, "kbps": kbps, "channels": ch}
+
+
+def burn_subtitle_plan(st):
+    codec = str(st.get("codec_name") or "")
+    if codec == "hdmv_pgs_subtitle":
+        return {"action": "copy", "why": ""}
+    if codec in TEXT_SUBTITLES:
+        return {"action": "srt", "why": "text subtitles are drawn as PGS"}
+    return {"action": "drop",
+            "why": f"Blu-ray has no place for {codec or 'these'} subtitles"}
+
+
+def _audio_bps(st, plan):
+    """What this track will cost on the disc, in bits a second."""
+    act = plan.get("action")
+    if act == "ac3":
+        return plan["kbps"] * 1000
+    if act == "lpcm":
+        # BD LPCM stores 20- and 24-bit samples alike in 24 bits, and an odd
+        # channel count in the next even one.
+        ch = plan["channels"] + (plan["channels"] % 2)
+        return ch * (16 if plan["bits"] == 16 else 24) * plan["rate"]
+    try:
+        bps = int(st.get("bit_rate") or 0)
+    except (TypeError, ValueError):
+        bps = 0
+    if not bps:
+        try:
+            bps = int(((st.get("tags") or {}).get("BPS")) or 0)
+        except (TypeError, ValueError):
+            bps = 0
+    if not bps and str(st.get("codec_name") or "").startswith("pcm_"):
+        try:
+            bps = int(st.get("channels") or 0) * int(
+                st.get("sample_rate") or 0) * (24 if "24" in str(
+                    st.get("codec_name")) else 16)
+        except (TypeError, ValueError):
+            bps = 0
+    return bps
+
+
+def _audio_peak_bps(st, plan):
+    """The most this track can ask of the disc's read rate in a second.
+
+    Everything here is constant-rate but DTS-HD Master Audio, which is
+    lossless and therefore as variable as the sound: half again over its
+    average is the allowance.
+    """
+    bps = _audio_bps(st, plan)
+    if plan.get("action") == "copy" and str(st.get("codec_name")) == "dts" \
+            and "HD" in str(st.get("profile") or ""):
+        return int(bps * 1.5)
+    return bps
+
+
+def _lines_class(height):
+    h = int(height or 0)
+    return "2160" if h > 1080 else "1080" if h > 720 else "720"
+
+
+def burn_iso_bytes(stream_bytes, seconds):
+    """What an image holding these streams will weigh, before it exists."""
+    return int(sum(stream_bytes) * BURN_TS_FACTOR
+               + float(seconds) * BURN_TS_PER_SECOND + BURN_FIXED_BYTES)
+
+
+def burn_video_budget(capacity_bytes, other_bytes, seconds, ts_factor=None):
+    """Bits a second the picture may average and still fit, or 0."""
+    factor = ts_factor or BURN_TS_FACTOR
+    usable = capacity_bytes * (1.0 - BURN_SAFETY)
+    room = ((usable - BURN_FIXED_BYTES - float(seconds) * BURN_TS_PER_SECOND)
+            / factor - sum(other_bytes))
+    if room <= 0 or seconds <= 0:
+        return 0
+    return int(room * 8 / float(seconds) * BURN_ENCODER_SHORTFALL)
+
+
+def vbv_underflows(packets, rate_bps, buffer_bits):
+    """How many frames a decoder with this buffer would wait for. 0 is
+    compliant.
+
+    packets is [(dts seconds, bytes)] in decode order. The buffer starts full
+    - the most a disc's first frame may be held back - fills at rate_bps up to
+    its size, and each frame leaves at its decode time. A frame bigger than
+    what is in the buffer at that moment is an underflow: the player would
+    have to stop and wait for it.
+    """
+    full = float(buffer_bits)
+    level = full
+    prev = None
+    bad = 0
+    for t, size in packets:
+        if prev is not None and t > prev:
+            level = min(full, level + (t - prev) * rate_bps)
+        prev = t if prev is None or t > prev else prev
+        level -= size * 8
+        if level < 0:
+            bad += 1
+            level = 0.0
+    return bad
+
+
+def stream_packet_census(ffprobe, path, video_index=None):
+    """Every packet's stream and size, once: ({index: bytes}, video packets).
+
+    One pass over the file answers both questions a plan has. How big each
+    track is - a file joined or muxed by ffmpeg carries no byte counts, so
+    they are summed - and whether the picture fits the disc's buffer, for
+    which the video packets are kept in decode order. 95 s for the 60 GB
+    Pride and Prejudice file, measured; it is reading the file, nothing else.
+    """
+    sizes = {}
+    vids = []
+    if not ffprobe:
+        return sizes, vids
+    rc, out = run([ffprobe, "-v", "error", "-show_entries",
+                   "packet=stream_index,dts_time,size", "-of", "csv=p=0",
+                   str(path)], mode="capture", readonly=True,
+                  keep_stderr=False)
+    if rc != 0:
+        return sizes, vids
+    for line in (out or "").splitlines():
+        parts = line.strip().rstrip(",").split(",")
+        if len(parts) < 3:
+            continue
+        try:
+            idx, size = int(parts[0]), int(parts[2])
+        except ValueError:
+            continue
+        sizes[idx] = sizes.get(idx, 0) + size
+        if video_index is not None and idx == video_index:
+            try:
+                vids.append((float(parts[1]), size))
+            except ValueError:
+                continue
+    vids.sort(key=lambda p: p[0])
+    return sizes, vids
+
+
+def _stream_bytes_tag(st, seconds=0.0):
+    """mkvmerge's byte count for a track, or 0 when it cannot be trusted.
+
+    NOT TRUSTED ON ITS OWN. A file cut out of another with a stream copy
+    keeps the original's statistics tags: MEASURED 27 Oct, a ten-minute
+    excerpt of the Fellowship carried the whole film's 5.6 GB for its DTS
+    track, and the plan put 10.8 GiB on a disc that came out at 5.0. The
+    tags' own BPS says how long they think the track is - bytes x 8 / BPS -
+    and a count whose length is not the film's is somebody else's.
+    """
+    tags = (st or {}).get("tags") or {}
+    try:
+        n = int(tags.get("NUMBER_OF_BYTES") or 0)
+        bps = int(tags.get("BPS") or 0)
+    except (TypeError, ValueError):
+        return 0
+    if n <= 0 or bps <= 0:
+        return 0
+    if seconds and abs(n * 8.0 / bps - float(seconds)) > (
+            0.02 * float(seconds) + 2.0):
+        return 0
+    return n
+
+
+def _system_bps(fmt, capacity_bytes):
+    """How fast a player reads the whole stream off this disc."""
+    if fmt == "bd":
+        return BD_SYSTEM_BPS
+    return (82_000_000 if capacity_bytes <= 51 * 10 ** 9 else
+            108_000_000 if capacity_bytes <= 67 * 10 ** 9 else
+            128_000_000)
+
+
+def burn_encode_seconds(v, seconds, engine):
+    """Roughly how long the picture's encode takes, in seconds."""
+    frames = float(seconds) * float(_rate_frac(v.get("rate_out")) or 24)
+    tall = _lines_class((v.get("frame") or (0, 1080))[1])
+    fps = dict(BURN_ENCODE_FPS).get((engine, tall))
+    if not fps:
+        return 0.0
+    return frames / fps
+
+
+def _roughly(sec):
+    """"about 41 hours" rather than 40:42:07 - an estimate, said as one."""
+    sec = float(sec)
+    if sec >= 2 * 3600:
+        return f"{sec / 3600:.0f} hours"
+    if sec >= 3600:
+        m = int((sec - 3600) // 60)
+        return "an hour" + (f" and {_plural(m, 'minute')}" if m else "")
+    return _plural(max(1, int(round(sec / 60))), "minute")
+
+
+def burn_plan(probe, fmt, capacity_bytes, seconds, sizes=None, vbv_bad=None,
+              encoder="gpu", packets=None):
+    """What to do to every stream of one film to put it on one disc.
+
+    Pure arithmetic over what was measured, so every rule can be checked
+    without an engine. sizes is {stream index: bytes} for the streams that
+    may be copied. packets is the picture's [(dts, bytes)], for the
+    buffer check; vbv_bad, when given, is that check's answer already.
+
+    Returns a dict: "video", "audio", "subs" (per-stream plans), "refuse" (a
+    sentence, or ""), "iso_bytes" (the estimate), "warnings" (what somebody
+    must know before hours are spent on it, and is asked about) and "notes"
+    (what is simply true).
+    """
+    sizes = dict(sizes or {})
+    notes = []
+    warnings = []
+    st = burn_video_stream(probe)
+    plan = {"format": fmt, "capacity": int(capacity_bytes),
+            "seconds": float(seconds), "audio": [], "subs": [],
+            "video": None, "refuse": "", "notes": notes,
+            "warnings": warnings, "iso_bytes": 0}
+    if st is None:
+        plan["refuse"] = "there is no picture in this file"
+        return plan
+    rate = burn_rate_of(st)
+    dr = burn_dynamic_range(st)
+    if dr == "dv5":
+        plan["refuse"] = ("its picture is Dolby Vision profile 5, whose "
+                          "colour only a Dolby Vision decoder can read; no "
+                          "disc format carries it, and converting it is not "
+                          "something this can do yet")
+        return plan
+
+    # THE SOUND AND THE SUBTITLES FIRST: what they take of the disc's read
+    # rate is what a copied picture has left.
+    other = []
+    for a in (probe.get("streams") or ()):
+        if a.get("codec_type") != "audio":
+            continue
+        ap = burn_audio_plan(a)
+        ap["index"] = a.get("index")
+        ap["lang"] = _lang_of(a)
+        ap["codec"] = a.get("codec_name")
+        if ap["action"] != "drop" and len(
+                [x for x in plan["audio"] if x["action"] != "drop"]) >= 32:
+            ap = {"action": "drop", "index": a.get("index"),
+                  "lang": ap["lang"], "codec": ap["codec"],
+                  "why": "a disc carries 32 sound tracks at most"}
+        ap["bps"] = _audio_bps(a, ap) if ap["action"] != "drop" else 0
+        ap["peak"] = _audio_peak_bps(a, ap) if ap["action"] != "drop" else 0
+        if ap["action"] == "copy":
+            ap["bytes"] = (sizes.get(a.get("index"))
+                           or _stream_bytes_tag(a, seconds)
+                           or int(ap["bps"] * float(seconds) / 8))
+        elif ap["action"] != "drop":
+            ap["bytes"] = int(ap["bps"] * float(seconds) / 8)
+        else:
+            ap["bytes"] = 0
+        what = f"sound {ap['lang']} {ap['codec']}"
+        if ap["action"] == "drop":
+            warnings.append(f"{what} is left off: {ap['why']}")
+        elif ap["action"] in ("ac3", "lpcm"):
+            if "atmos" in str(a.get("profile") or "").lower():
+                warnings.append(
+                    f"{what} is Dolby Atmos, and the disc cannot carry it "
+                    f"as it is: it becomes "
+                    + ("LPCM" if ap["action"] == "lpcm" else "Dolby Digital")
+                    + " and the Atmos height information is lost - the "
+                      f"{ap.get('channels')}-channel mix underneath is kept")
+            if ap["action"] == "lpcm" and ap.get("rate") and str(
+                    ap.get("rate")) != str(a.get("sample_rate")):
+                notes.append(f"{what} is resampled from "
+                             f"{a.get('sample_rate')} Hz to {ap['rate']} Hz")
+        plan["audio"].append(ap)
+        other.append(ap["bytes"])
+    if not [a for a in plan["audio"] if a["action"] != "drop"]:
+        warnings.append("the film has no sound a disc can carry")
+    for s in (probe.get("streams") or ()):
+        if s.get("codec_type") != "subtitle":
+            continue
+        sp = burn_subtitle_plan(s)
+        sp["index"] = s.get("index")
+        sp["lang"] = _lang_of(s)
+        sp["codec"] = s.get("codec_name")
+        sp["forced"] = bool((s.get("disposition") or {}).get("forced"))
+        if sp["action"] != "drop" and len(
+                [x for x in plan["subs"] if x["action"] != "drop"]) >= 32:
+            sp["action"] = "drop"
+            sp["why"] = "a disc carries 32 subtitle tracks at most"
+        if sp["action"] == "copy":
+            sp["bytes"] = (sizes.get(s.get("index"))
+                           or _stream_bytes_tag(s, seconds) or 0)
+        elif sp["action"] == "srt":
+            # A drawn caption is a bitmap; a few hundred kilobytes a minute
+            # of dialogue is the order of a PGS track off a pressed disc.
+            sp["bytes"] = int(float(seconds) * 6000)
+        else:
+            sp["bytes"] = 0
+            warnings.append(f"subtitle {sp['lang']} {sp['codec']} is left "
+                            f"off: {sp['why']}")
+        plan["subs"].append(sp)
+        other.append(sp["bytes"])
+    sound = sum(a["peak"] for a in plan["audio"] if a["action"] != "drop")
+    system = _system_bps(fmt, capacity_bytes)
+    cap, buf = ((UHD_VIDEO_MAX_BPS, UHD_VIDEO_BUFFER_BITS)
+                if fmt == "uhd" else
+                (BD_VIDEO_MAX_BPS, BD_VIDEO_BUFFER_BITS))
+    # What a picture may take of the read rate once its sound has had its
+    # share - the disc reads ONE stream, and it holds all of them, each in
+    # the mux's packets (BURN_RATE_FACTOR).
+    room = max(0, min(cap, int(
+        (system - BURN_TS_PER_SECOND * 8 * 188 / 192) / BURN_RATE_FACTOR
+        - sound)))
+
+    why = burn_video_copy_refusal(st, fmt, rate)
+    v = {"index": st.get("index"), "codec": st.get("codec_name"),
+         "src": (st.get("width"), st.get("height")), "rate": rate,
+         "range": dr, "action": "copy" if not why else "encode",
+         "why": why, "bps": 0, "frame": (st.get("width"), st.get("height")),
+         "scan": "i" if _is_interlaced(st) else "p", "rate_out": rate,
+         "how": "", "tonemap": False}
+    forced = False
+    if not why:
+        bad_buf = vbv_bad
+        bad_rate = 0
+        if bad_buf is None and packets:
+            bad_buf = vbv_underflows(packets, cap, buf)
+            if not bad_buf and room < cap:
+                bad_rate = vbv_underflows(packets, room, buf)
+        if bad_buf:
+            v["action"] = "encode"
+            v["why"] = (f"{bad_buf} frame(s) arrive faster than the disc's "
+                        f"buffer can take them")
+            forced = True
+        elif bad_rate:
+            v["action"] = "encode"
+            v["why"] = (f"with {sound / 1e6:.1f} Mb/s of sound beside it, "
+                        f"{bad_rate} frame(s) of the picture arrive faster "
+                        f"than a player reads the disc")
+            forced = True
+    if v["action"] == "copy" and _dovi(st):
+        # The HDR10 picture underneath, without the Dolby layers: every 4K
+        # player shows that, and the layers are a second stream on a pressed
+        # disc that a file carries in a form no disc does.
+        v["action"] = "strip"
+        v["why"] = "the Dolby Vision layers are taken off the HDR10 picture"
+        warnings.append("Dolby Vision is not kept: the disc carries the "
+                        "HDR10 picture underneath it, which every 4K player "
+                        "shows")
+    plan["video"] = v
+
+    def to_encode():
+        shape, reason = burn_encode_shape(st, fmt, rate)
+        if shape is None:
+            plan["refuse"] = reason
+            return False
+        v["frame"], v["scan"], v["rate_out"], v["how"] = shape
+        v["tonemap"] = (fmt == "bd" and dr in ("hdr10", "hlg")) or \
+            (fmt == "uhd" and dr == "hlg")
+        v["codec_out"] = "hevc" if fmt == "uhd" else "h264"
+        return True
+
+    if v["action"] == "encode" and not to_encode():
+        return plan
+    video_bytes = 0
+    if v["action"] in ("copy", "strip"):
+        video_bytes = (sizes.get(v["index"])
+                       or _stream_bytes_tag(st, seconds))
+        if not video_bytes:
+            plan["refuse"] = ("the size of its picture could not be "
+                              "measured, so there is no saying whether it "
+                              "fits")
+            return plan
+    as_is = burn_iso_bytes(other + [video_bytes], seconds) \
+        if v["action"] in ("copy", "strip") else 0
+    if v["action"] in ("copy", "strip") and \
+            as_is > capacity_bytes * (1.0 - BURN_SAFETY):
+        v["action"] = "encode"
+        v["why"] = (f"as it is it needs {human_size(as_is)} and the disc "
+                    f"holds {human_size(capacity_bytes)}")
+        if not to_encode():
+            return plan
+        holds = next((label for key, label, sectors in BURN_DISCS
+                      if not (fmt == "uhd" and key == "25")
+                      and as_is <= sectors * SECTOR * (1.0 - BURN_SAFETY)),
+                     None)
+        warnings.append(
+            f"the disc is too small for the film as it is - "
+            f"{human_size(as_is)} on a {human_size(capacity_bytes)} disc - "
+            f"so its picture is re-encoded to fit"
+            + (f"; a {holds} holds it untouched" if holds else
+               "; no single disc holds it untouched"))
+    elif forced:
+        warnings.append(f"the picture has to be re-encoded: {v['why']}")
+    if v["action"] == "encode":
+        v["maxrate"] = room
+        v["bufsize"] = buf if fmt == "bd" else min(buf, room)
+        budget = burn_video_budget(capacity_bytes, other, seconds)
+        # Never asked to average at its own ceiling: a variable rate needs
+        # somewhere to go up to.
+        v["bps"] = int(min(budget, room * 0.85))
+        tall = _lines_class(v["frame"][1])
+        floor, warn_at = dict(BURN_FLOOR_BPS)[tall]
+        if room <= 0:
+            plan["refuse"] = ("its sound alone takes the whole of the rate "
+                              "a disc can read")
+            return plan
+        if v["bps"] < floor:
+            need = next((label for key, label, sectors in BURN_DISCS
+                         if burn_video_budget(sectors * SECTOR, other,
+                                              seconds) >= floor), None)
+            plan["refuse"] = (
+                f"to fit, the picture would average "
+                f"{v['bps'] / 1e6:.1f} Mb/s, which is below "
+                f"{floor / 1e6:.0f} Mb/s for {tall} lines - "
+                + (f"it needs a {need} at least" if need else
+                   "no single disc holds it watchably"))
+            plan["too_small"] = True
+            return plan
+        if v["bps"] < warn_at:
+            warnings.append(f"the picture averages {v['bps'] / 1e6:.1f} "
+                            f"Mb/s to fit, which is visibly short of a "
+                            f"pressed disc - a bigger disc keeps more of it")
+        if v["tonemap"]:
+            warnings.append(
+                "the picture is HDR and this disc is SDR, so it is "
+                "tone-mapped: it will not look like the HDR original"
+                + (" - --format uhd keeps the HDR for a 4K player"
+                   if fmt == "bd" else
+                   " (HLG is not one of Ultra HD Blu-ray's formats)"))
+        engine = "cpu" if (encoder != "gpu" or v["scan"] in ("i", "fake")) \
+            else "nvenc"
+        took = burn_encode_seconds(v, seconds, engine)
+        if engine == "cpu":
+            warnings.append(
+                "the picture is encoded on the processor"
+                + (" - the GPU encoder cannot write the fields this needs"
+                   if encoder == "gpu" else "")
+                + (f": about {_roughly(took)} for this film" if took
+                   else ": expect it to take hours"))
+        elif took:
+            notes.append(f"encoding the picture takes about "
+                         f"{_roughly(took)} on the GPU")
+        src_h = int(st.get("height") or 0)
+        if src_h and src_h <= 576 and v["frame"][1] >= 720:
+            notes.append(f"standard definition is upscaled to "
+                         f"{v['frame'][0]}x{v['frame'][1]}")
+        if v["how"] == "bwdif":
+            notes.append(f"the interlaced picture is deinterlaced to "
+                         f"{v['rate_out']} frames a second")
+        elif v["how"] == "double":
+            notes.append(f"each frame is shown twice, for the "
+                         f"{v['rate_out']} a disc allows at this size")
+        sub_canvas = (1920, 1080) if v["frame"][1] >= 1080 else \
+            tuple(v["frame"])
+        if any(s["action"] == "copy" for s in plan["subs"]) and \
+                ((1920, 1080) if src_h >= 1080 else
+                 (st.get("width"), st.get("height"))) != sub_canvas:
+            notes.append(f"the PGS subtitles are rescaled to the disc's "
+                         f"{sub_canvas[0]}x{sub_canvas[1]} picture")
+        video_bytes = int(v["bps"] * float(seconds) / 8)
+    plan["video_bytes"] = int(video_bytes)
+    plan["iso_bytes"] = burn_iso_bytes(other + [video_bytes], seconds)
+    smaller = next((label for key, label, sectors in BURN_DISCS
+                    if not (fmt == "uhd" and key == "25")
+                    and sectors * SECTOR < capacity_bytes
+                    and plan["iso_bytes"]
+                    <= sectors * SECTOR * (1.0 - BURN_SAFETY)), None)
+    if smaller and v["action"] in ("copy", "strip"):
+        notes.append(f"a {smaller} would hold it as well")
+    return plan
+
+
+def burn_pick_disc(probe_plan, want, fmt):
+    """The smallest standard disc this plan fits as it is, by key."""
+    for key, _label, sectors in BURN_DISCS:
+        if want not in ("", "auto") and key != want:
+            continue
+        if fmt == "uhd" and key == "25" and want in ("", "auto"):
+            # Ultra HD Blu-ray is defined for 50, 66 and 100 GB discs. A
+            # single layer is never picked for it unasked.
+            continue
+        if probe_plan(sectors * SECTOR):
+            return key
+    return BURN_DISCS[-1][0] if want in ("", "auto") else want
+
+
+def _sentence(text):
+    text = str(text or "").strip()
+    return (text[0].upper() + text[1:] + ("" if text.endswith(".") else "."))\
+        if text else ""
+
+
+def say_burn_plan(name, plan):
+    """The plan, as facts: what each stream is and what happens to it, then
+    what somebody has to know before it starts."""
+    v = plan["video"] or {}
+    say(f"  {name}")
+    say(f"    disc     {burn_format_name(plan['format'])} on a "
+        f"{burn_disc_for_sectors(plan['capacity'] // SECTOR)[1]}: "
+        f"{human_size(plan['iso_bytes'])} of "
+        f"{human_size(plan['capacity'])}")
+    src = v.get("src") or ("?", "?")
+    rng = "" if v.get("range") == "sdr" else " " + str(v.get("range")).upper()
+    line = (f"    picture  {v.get('codec')} {src[0]}x{src[1]} "
+            f"{v.get('rate') or '?'}{rng}")
+    if v.get("action") == "copy":
+        say(line + "  -> copied")
+    elif v.get("action") == "strip":
+        say(line + "  -> copied, HDR10 layer only")
+    elif v.get("action") == "encode":
+        fr = v.get("frame") or (0, 0)
+        scan = "i" if v.get("scan") in ("i", "fake") else "p"
+        say(line + f"  -> {dict(CODEC_SHOWN).get(v.get('codec_out'), '')} "
+            f"{fr[0]}x{fr[1]} {v.get('rate_out')}{scan}"
+            f"{' SDR' if v.get('tonemap') else ''} at "
+            f"{v.get('bps', 0) / 1e6:.1f} Mb/s")
+    if v.get("why") and v.get("action") != "copy":
+        say(col(f"             {v['why']}", C.DIM))
+    for a in plan["audio"]:
+        what = {"copy": "copied", "drop": "left off",
+                "ac3": f"Dolby Digital {a.get('kbps')} kb/s",
+                "lpcm": f"LPCM {a.get('bits')}-bit "
+                        f"{(a.get('rate') or 0) // 1000} kHz"}.get(
+            a["action"], a["action"])
+        say(f"    sound    {a.get('lang')} {a.get('codec')}  -> {what}")
+        if a.get("why") and a["action"] != "drop":
+            say(col(f"             {a['why']}", C.DIM))
+    for s in plan["subs"]:
+        what = {"copy": "copied", "drop": "left off",
+                "srt": "drawn as PGS"}.get(s["action"], s["action"])
+        say(f"    subtitle {s.get('lang')} {s.get('codec')}"
+            f"{' (forced)' if s.get('forced') else ''}  -> {what}")
+    for n in plan["notes"]:
+        info(_sentence(n))
+    for w in plan["warnings"]:
+        warn(_sentence(w))
+
+
+# ---- the engines -----------------------------------------------------------
+
+
+def burn_color(st, v):
+    """((primaries, transfer, matrix) the encode is, conversion filter or "").
+
+    A disc's high-definition picture is BT.709 and its standard-definition
+    one BT.601, and a picture that crosses from one to the other is
+    CONVERTED, not relabelled: setparams changes only what the stream says,
+    and a DVD's matrix read as 709 comes out with every colour a little off.
+    """
+    if v.get("codec_out") == "hevc" and v.get("range") == "hdr10" \
+            and not v.get("tonemap"):
+        return ("bt2020", "smpte2084", "bt2020nc"), ""
+    out_h = int(v["frame"][1])
+    want = (_SD_PAL if out_h == 576 else _SD_NTSC) if out_h <= 576 else _HD
+    if v.get("tonemap"):
+        return want, ""             # the tone map lands on BT.709 itself
+    _p, _t, mtx, _r = color_tags(st)
+    if out_h > 576 and mtx in ("smpte170m", "bt470bg"):
+        return want, ("colorspace=all=bt709:iall="
+                      + ("bt601-6-625" if mtx == "bt470bg"
+                         else "bt601-6-525"))
+    if out_h <= 576 and mtx == "bt709":
+        return want, ("colorspace=all="
+                      + ("bt601-6-625" if out_h == 576 else "bt601-6-525")
+                      + ":iall=bt709")
+    return want, ""
+
+
+def burn_video_filters(st, v):
+    """The -vf chain for an encode, from its plan. Pure."""
+    vf = []
+    if v.get("how") == "bwdif":
+        vf.append("bwdif=mode=send_field")
+    tags, convert = burn_color(st, v)
+    if convert:
+        vf.append(convert)
+    fr = tuple(v["frame"])
+    interlaced_out = v.get("scan") == "i"
+    if interlaced_out:
+        # Fields are scaled as fields. Only the frame width ever changes
+        # here - 1440 to 1920 - and a picture kept interlaced is never made
+        # taller or shorter.
+        if (int(st.get("width") or 0), int(st.get("height") or 0)) != fr:
+            vf.append(f"scale={fr[0]}:{fr[1]}:interl=1:flags=lanczos")
+        sar = _sar_of(st)
+        if fr in ((1920, 1080),):
+            vf.append("setsar=1")
+        else:
+            vf.append(f"setsar={sar[0]}/{sar[1]}")
+        frame_plan = {"filters": []}
+    else:
+        frame_plan = fit_plan(int(st.get("width") or 0),
+                              int(st.get("height") or 0), _sar_of(st),
+                              screen=f"{fr[0]}x{fr[1]}", fit="pad")
+    filters = list(frame_plan.get("filters") or ())
+    scale = [f for f in filters if f.startswith("scale=")]
+    rest = [f for f in filters if not f.startswith("scale=")]
+    vf += scale
+    if v.get("tonemap"):
+        # In linear light, at the size it will be shown, then back to BT.709.
+        # Scaled first because a tone map is the expensive part and a 4K
+        # picture is four times the pixels of the 1080p one it becomes. The
+        # mastering and light-level data go with the HDR: an SDR stream
+        # carrying them tells a television to switch modes it should not.
+        vf += ["zscale=t=linear:npl=100", "format=gbrpf32le",
+               "zscale=p=bt709", "tonemap=tonemap=hable:desat=0",
+               "zscale=t=bt709:m=bt709:r=tv",
+               "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA",
+               "sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL"]
+    vf += rest
+    if v.get("how") == "double":
+        vf.append("fps=" + str(_rate_frac(v["rate_out"])))
+    # In the filter chain and not as output options: ffmpeg 9 accepts
+    # -color_primaries and -color_trc there and ignores them. See the same
+    # note in build_ffmpeg_encode.
+    vf.append(f"setparams=color_primaries={tags[0]}:color_trc={tags[1]}:"
+              f"colorspace={tags[2]}:range=tv")
+    vf.append("format=" + ("p010le" if v.get("codec_out") == "hevc"
+                           else "yuv420p"))
+    return vf
+
+
+def burn_video_encoder(settings, ffmpeg, v):
+    """"nvenc" or "cpu" for this encode."""
+    want = str(sget(settings, "burn.encoder", "auto") or "auto").lower()
+    if v.get("scan") in ("i", "fake"):
+        return "cpu"
+    if want == "cpu":
+        return "cpu"
+    vc = "x265" if v.get("codec_out") == "hevc" else "x264"
+    got = detect_hw(ffmpeg, vc)
+    if got == "nvenc":
+        return "nvenc"
+    # burn.encoder = gpu with no GPU to use was a warning in the plan, and
+    # was asked about before anything started.
+    return "cpu"
+
+
+def burn_video_command(ffmpeg, src, st, v, out, engine, passno=0,
+                       passlog=None, hw_decode="auto"):
+    """The ffmpeg command for the picture alone. Pure.
+
+    One encoder per ffmpeg, as build_ffmpeg_encode learned the hard way: the
+    audio is never in this pass. Every flag below that is not a rate is a
+    rule of the format - see the section comment - and the H.264 ones were
+    read back out of a test encode on 27 Oct with trace_headers: level 4.1,
+    four slices a frame, a delimiter before every picture, an IDR every 24
+    frames, and the 40 Mb/s / 30 Mbit buffer written into the stream's own
+    HRD.
+    """
+    cmd = [str(ffmpeg), "-hide_banner", "-nostdin", "-y"]
+    if engine == "nvenc" and hw_decode != "off":
+        cmd += ["-hwaccel", "cuda"]
+    cmd += ["-i", str(src), "-map", f"0:{v['index']}", "-an", "-sn", "-dn",
+            "-map_chapters", "-1", "-map_metadata", "-1",
+            "-vf", ",".join(burn_video_filters(st, v))]
+    g = _keyint(v["rate_out"])
+    rate = f"{int(v['bps'])}"
+    maxrate = f"{int(v['maxrate'])}"
+    buf = f"{int(v['bufsize'])}"
+    if v.get("codec_out") == "hevc":
+        if engine == "nvenc":
+            # MEASURED 27 Oct: hevc_nvenc in this ffmpeg writes the mastering
+            # display and content light level SEI into the bitstream - a raw
+            # .hevc with no container around it carried both - so an HDR10
+            # source keeps them through the GPU. Unlike av1_nvenc; see
+            # _HDR_ENCODERS.
+            cmd += ["-c:v", "hevc_nvenc", "-preset", "p7", "-tune", "hq",
+                    "-profile:v", "main10", "-tier", "high", "-level", "5.1",
+                    "-rc", "vbr", "-multipass", "fullres", "-b:v", rate,
+                    "-maxrate", maxrate, "-bufsize", buf, "-g", str(g),
+                    "-bf", "3", "-aud", "1", "-spatial-aq", "1",
+                    "-temporal-aq", "1"]
+        else:
+            params = (f"uhd-bd=1:keyint={g}:min-keyint=1:aud=1:hrd=1:"
+                      f"repeat-headers=1:vbv-maxrate={int(v['maxrate']) // 1000}:"
+                      f"vbv-bufsize={int(v['bufsize']) // 1000}:log-level=error")
+            if passno:
+                params += f":pass={passno}:stats={passlog}"
+            cmd += ["-c:v", "libx265", "-preset", "slow", "-profile:v",
+                    "main10", "-b:v", rate, "-x265-params", params]
+    else:
+        if engine == "nvenc":
+            cmd += ["-c:v", "h264_nvenc", "-preset", "p7", "-tune", "hq",
+                    "-profile:v", "high", "-level", "4.1", "-rc", "vbr",
+                    "-multipass", "fullres", "-b:v", rate,
+                    "-maxrate", maxrate, "-bufsize", buf, "-g", str(g),
+                    "-bf", "3", "-bluray-compat", "1", "-aud", "1",
+                    "-slices", "4", "-spatial-aq", "1", "-temporal-aq", "1"]
+        else:
+            # x264 spells PAL's transfer as the system, not the gamma.
+            tags = burn_color(st, v)[0]
+            trc = {"gamma28": "bt470bg", "gamma22": "bt470m"}.get(tags[1],
+                                                                  tags[1])
+            params = (f"bluray-compat=1:keyint={g}:min-keyint=1:slices=4:"
+                      f"b-pyramid=strict:bframes=3:ref=4:nal-hrd=vbr:aud=1:"
+                      f"vbv-maxrate={int(v['maxrate']) // 1000}:"
+                      f"vbv-bufsize={int(v['bufsize']) // 1000}:"
+                      f"colorprim={tags[0]}:transfer={trc}:"
+                      f"colormatrix={tags[2]}")
+            if v.get("scan") == "fake":
+                params += ":fake-interlaced=1:pic-struct=1"
+            elif v.get("scan") == "i":
+                params += ":bff=1" if str(st.get("field_order")).lower() \
+                    in ("bb", "bt") else ":tff=1"
+            cmd += ["-c:v", "libx264", "-preset", "slow", "-profile:v",
+                    "high", "-level", "4.1", "-b:v", rate, "-x264-params",
+                    params]
+            if passno:
+                cmd += ["-pass", str(passno), "-passlogfile", str(passlog)]
+    fr = tuple(v["frame"])
+    if v.get("scan") != "i":
+        cmd += ["-aspect", "16:9" if fr[0] * 9 == fr[1] * 16 else
+                f"{fr[0]}:{fr[1]}"]
+    if passno == 1:
+        return cmd + ["-f", "null", "NUL" if os.name == "nt" else "/dev/null"]
+    return cmd + ["-f", "matroska", str(out)]
+
+
+def burn_strip_command(ffmpeg, src, v, out):
+    """Copy the HEVC picture without its Dolby Vision NAL units (62 and 63:
+    the RPU and the enhancement layer), into a bare stream tsMuxeR reads."""
+    return [str(ffmpeg), "-hide_banner", "-nostdin", "-y", "-i", str(src),
+            "-map", f"0:{v['index']}", "-an", "-sn", "-dn", "-c:v", "copy",
+            "-bsf:v", "filter_units=remove_types=62|63", "-f", "hevc",
+            str(out)]
+
+
+def burn_audio_command(ffmpeg, src, a, out):
+    """One track into something the disc takes. One track per ffmpeg."""
+    cmd = [str(ffmpeg), "-hide_banner", "-nostdin", "-y", "-i", str(src),
+           "-map", f"0:{a['index']}", "-vn", "-sn", "-dn",
+           "-map_chapters", "-1", "-map_metadata", "-1"]
+    if a["action"] == "ac3":
+        cmd += ["-filter:a",
+                "aformat=channel_layouts=5.1(side)|5.1|5.0(side)|5.0|4.1|"
+                "quad|4.0|3.1|3.0|2.1|stereo|mono",
+                "-c:a", "ac3", "-b:a", f"{a['kbps']}k", "-ar", "48000"]
+    else:
+        cmd += ["-c:a", "pcm_s16le" if a["bits"] == 16 else "pcm_s24le",
+                "-ar", str(a["rate"])]
+        if a.get("rate") and a.get("rate") != a.get("src_rate"):
+            cmd += ["-af", "aresample=resampler=soxr"]
+    return cmd + ["-f", "matroska", str(out)]
+
+
+def burn_subtitle_command(ffmpeg, src, s, out):
+    return [str(ffmpeg), "-hide_banner", "-nostdin", "-y", "-i", str(src),
+            "-map", f"0:{s['index']}", "-c:s", "srt", "-f", "srt", str(out)]
+
+
+def tsmuxer_tracks(tsmuxer, path):
+    """tsMuxeR's own list of a file's tracks: [{"id", "codec", "lang"}].
+
+    The meta file names a track of a container by tsMuxeR's number for it,
+    which for Matroska is the file's TrackNumber - not ffprobe's index. So it
+    is asked, and burn_track_ids lines its answer up against ffprobe's.
+    """
+    rc, out = run([str(tsmuxer), str(path)], mode="capture", readonly=True,
+                  timeout=600)
+    tracks = []
+    cur = None
+    for line in (out or "").splitlines():
+        m = re.match(r"\s*Track ID:\s*(\d+)", line)
+        if m:
+            cur = {"id": int(m.group(1)), "codec": "", "lang": ""}
+            tracks.append(cur)
+            continue
+        if cur is None:
+            continue
+        m = re.match(r"\s*Stream ID:\s*(\S+)", line)
+        if m:
+            cur["codec"] = m.group(1)
+            continue
+        m = re.match(r"\s*Stream lang:\s*(\S*)", line)
+        if m:
+            cur["lang"] = m.group(1)
+    return tracks
+
+
+def burn_track_ids(probe, tracks):
+    """{ffprobe index: tsMuxeR track id}, or None when they do not line up.
+
+    By order, among the streams that are tracks - attachments and cover art
+    are not - and checked by kind, so a file whose numbering is not the
+    simple one is refused rather than given the wrong track.
+    """
+    streams = [s for s in (probe or {}).get("streams") or ()
+               if s.get("codec_type") in ("video", "audio", "subtitle")
+               and not (s.get("disposition") or {}).get("attached_pic")]
+    tracks = sorted(tracks or (), key=lambda t: t["id"])
+    if len(streams) != len(tracks):
+        return None
+    out = {}
+    for s, t in zip(streams, tracks):
+        kind = {"video": "V_", "audio": "A_", "subtitle": "S_"}[
+            s["codec_type"]]
+        if t["codec"] and not t["codec"].startswith(kind):
+            return None
+        out[s.get("index")] = t["id"]
+    return out
+
+
+def _meta_quote(path):
+    return '"' + str(path).replace('"', "") + '"'
+
+
+def _hms_ms(sec):
+    sec = max(0.0, float(sec))
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = sec - h * 3600 - m * 60
+    return f"{h:02d}:{m:02d}:{s:06.3f}"
+
+
+def burn_label(name):
+    """A disc label tsMuxeR and every player will take: ASCII, 32 at most."""
+    t = re.sub(r"[^A-Za-z0-9 _.-]+", " ", str(name or "")).strip()
+    t = re.sub(r"\s+", " ", t)[:32].strip()
+    return t or "BLURAY"
+
+
+def tsmuxer_meta(plan, rows, chapters=(), label=""):
+    """The meta file tsMuxeR is driven by. Pure.
+
+    rows is [(kind, codec name, path, track id or None, params)] in the order
+    the disc should list them - picture, then sound, then subtitles - which
+    is also the order a player numbers them in.
+    """
+    opts = ["MUXOPT", "--no-pcr-on-video-pid", "--new-audio-pes",
+            "--blu-ray-v3" if plan["format"] == "uhd" else "--blu-ray",
+            "--vbr"]
+    end = float(plan.get("seconds") or 0.0)
+    marks = sorted({round(float(c), 3) for c in chapters
+                    if float(c) >= 0 and (not end or float(c) < end - 1.0)})
+    if marks:
+        # A playlist's first mark is where it starts, whatever the file's
+        # first chapter says.
+        if marks[0] > 0.5:
+            marks = [0.0] + marks
+        # A Blu-ray playlist holds 999 marks at most.
+        opts.append("--custom-chapters="
+                    + ";".join(_hms_ms(c) for c in marks[:999]))
+    else:
+        # A disc with no chapters cannot be skipped through at all, and a
+        # player's skip button is how people find their place.
+        opts.append("--auto-chapters=5")
+    opts += ["--vbv-len=500", f'--label="{burn_label(label)}"']
+    lines = [" ".join(opts)]
+    for _kind, codec, path, track, params in rows:
+        bits = [codec, _meta_quote(path)] + list(params)
+        if track is not None:
+            bits.append(f"track={int(track)}")
+        lines.append(", ".join(bits))
+    return "\n".join(lines) + "\n"
+
+
+def tsmuxer_parser(prog):
+    rx = re.compile(r"(\d+(?:\.\d+)?)% complete")
+
+    def parse(line):
+        m = rx.search(line)
+        if m:
+            prog.update(min(1.0, float(m.group(1)) / 100.0))
+    return parse
+
+
+# ---- the image, checked before a sector is written ------------------------
+
+
+# HOW FAST A DISC ASKS TO BE READ is written in it: every 192-byte packet of
+# an .m2ts begins with the moment (27 MHz, 30 bits) a player hands its
+# 188-byte TS packet on, so the arrival times ARE the read rate. MEASURED 27
+# Oct, and the reason this is read from the image rather than planned:
+# tsMuxeR 2.7.0 stamps every frame's packets a fixed --vbv-len ahead of the
+# frame's decode instead of spreading a big frame out ahead of it, so the
+# rate in any second is that second's frames plus the sound - the encoder's
+# buffer, which lets a second carry its peak rate plus 30 Mbit, never
+# reaches the disc. And its --maxbitrate does nothing in VBR mode (its
+# pacing multiplies the clock by the rate; an image muxed with
+# --maxbitrate=48000 came out byte-identical to one without). Three minutes
+# of the Fellowship's Moria, encoded to burn's own 50 GB plans: the Blu-ray
+# (29.7 Mb/s, peaks capped at 39.9) asks for 49.7 Mb/s in its busiest
+# second, 69.7 in its busiest tenth; the Ultra HD disc 47.7 of its 82.
+# Pride and Prejudice's own picture, copied: 33.1.
+M2TS_EVERY = 256
+
+
+def m2ts_read_peak(path, window=1.0, every=M2TS_EVERY):
+    """(bits a second, seconds in) for the busiest `window` of an .m2ts,
+    from its packets' arrival times, or None when it cannot be read.
+
+    One packet in `every` is looked at - a film in the time it takes to read
+    it, to within 0.4 Mb/s.
+    """
+    tick, wrap = 27_000_000, 1 << 30
+    step = 192 * every
+    times = []
+    base, last = 0, None
+    try:
+        with open(path, "rb") as f:
+            while True:
+                # A whole number of steps, so the samples stay on packet
+                # boundaries from one read to the next.
+                chunk = f.read(step * 64)
+                if not chunk:
+                    break
+                for b0, b1, b2, b3 in zip(chunk[0::step], chunk[1::step],
+                                          chunk[2::step], chunk[3::step]):
+                    # The top two bits are the copy permission, not time.
+                    a = ((b0 & 0x3F) << 24) | (b1 << 16) | (b2 << 8) | b3
+                    if last is not None and a < last - wrap // 2:
+                        base += wrap
+                    last = a
+                    times.append(base + a)
+    except OSError:
+        return None
+    if len(times) < 2:
+        return None
+    span = int(float(window) * tick)
+    best, at, j = 0, times[0], 0
+    for i, t in enumerate(times):
+        while t - times[j] > span:
+            j += 1
+        if i - j > best:
+            best, at = i - j, times[j]
+    return (best * every * 188 * 8 / float(window), (at - times[0]) / tick)
+
+
+def burn_check_image(ffprobe, iso, plan, src_seconds, capacity_bytes,
+                     ffmpeg=None, src=None, found=None):
+    """[problem, ...] with a finished image, or [] when it is a disc.
+
+    The film, not the image. A structurally perfect image has held the wrong
+    film here before - see verified_reread and the Harry Potter repair - so
+    the playlist must run as long as the source, every stream the plan kept
+    must be in the clip, every one must reach the end, and pictures must
+    actually decode at the start, the middle and the end.
+
+    found, a dict, is given what was measured that is not a fault:
+    "read_peak", from m2ts_read_peak.
+    """
+    problems = []
+    try:
+        size = Path(iso).stat().st_size
+    except OSError as e:
+        return [f"the image cannot be read: {e}"]
+    if size > capacity_bytes:
+        problems.append(f"the image is {human_size(size)} and the disc holds "
+                        f"{human_size(capacity_bytes)}")
+    vol = udf_reader_for_image(iso)
+    if vol is None:
+        return problems + ["the image is not a UDF filesystem"]
+    try:
+        for need in ("BDMV/index.bdmv", "BDMV/MovieObject.bdmv",
+                     "BDMV/PLAYLIST/00000.mpls", "BDMV/CLIPINF/00000.clpi",
+                     "BDMV/STREAM/00000.m2ts"):
+            if vol.find(need) is None:
+                problems.append(f"{need} is missing")
+        mp = udf_playlists(vol).get("00000.mpls")
+    finally:
+        try:
+            vol._fh.close()
+        except Exception:                                        # noqa: BLE001
+            pass
+    if problems:
+        return problems
+    if not mp:
+        return ["the playlist cannot be read"]
+    # src_seconds is the film's PICTURE - see burn_one - because a playlist
+    # runs as long as its picture, and a film's sound can outlast it: the
+    # Fellowship's DTS runs 1.05 s past its last frame.
+    if src_seconds and abs(float(mp["seconds"]) - float(src_seconds)) > 1.0:
+        problems.append(f"the playlist runs {human_time(mp['seconds'])} and "
+                        f"the film's picture {human_time(src_seconds)}")
+    letter = mount_image(iso)
+    if not letter:
+        return problems + ["the image would not mount for checking"]
+    try:
+        m2ts = Path(f"{letter}:/BDMV/STREAM/00000.m2ts")
+        got = ffprobe_streams(ffprobe, m2ts) or {"streams": []}
+        kinds = [s.get("codec_type") for s in got.get("streams") or ()]
+        want_a = len([a for a in plan["audio"] if a["action"] != "drop"])
+        want_s = len([s for s in plan["subs"] if s["action"] != "drop"])
+        if kinds.count("video") < 1:
+            problems.append("the disc's stream has no picture")
+        if kinds.count("audio") != want_a:
+            problems.append(f"the disc carries {kinds.count('audio')} sound "
+                            f"track(s) where {want_a} were planned")
+        if kinds.count("subtitle") != want_s:
+            problems.append(f"the disc carries {kinds.count('subtitle')} "
+                            f"subtitle track(s) where {want_s} were planned")
+        for row in short_streams(ffprobe, m2ts) or ():
+            problems.append(
+                f"stream {row['index']} ({row['kind']}, {row['codec']}) "
+                + ("never plays" if row["last"] is None else
+                   f"stops {human_time(row['short'])} before the picture"))
+        if ffmpeg:
+            got_f, of = frames_come_out(ffmpeg, m2ts, float(mp["seconds"]))
+            if got_f < of:
+                problems.append(f"pictures decode at {got_f} of {of} places "
+                                f"sampled")
+        if src is not None:
+            problems += burn_sync_problems(ffprobe, src, m2ts, plan)
+        if found is not None and not problems:
+            found["read_peak"] = m2ts_read_peak(m2ts)
+    finally:
+        unmount_image(iso)
+    return problems
+
+
+def _first_video_pts(ffprobe, path):
+    rc, out = run([ffprobe, "-v", "error", "-select_streams", "v:0",
+                   "-read_intervals", "%+#1", "-show_entries",
+                   "packet=pts_time", "-of", "csv=p=0", str(path)],
+                  mode="capture", readonly=True, keep_stderr=False)
+    try:
+        return float((out or "").strip().splitlines()[0].rstrip(","))
+    except (IndexError, ValueError):
+        return None
+
+
+def burn_sync_problems(ffprobe, src, m2ts, plan, tol=0.15):
+    """Sound tracks that end somewhere else against the picture than they do
+    in the film. [] when every one is where it was.
+
+    The END, measured from the picture's first frame, because it is the one
+    place that does not care how the start was handled: a track a mux shifted
+    reads late or early there by exactly the shift, and one whose lead was
+    trimmed or padded reads true. MEASURED 27 Oct: the image check passed a
+    disc whose sound ran half a second early, because nothing in it compared
+    the tracks with each other.
+    """
+    kept = [a for a in plan["audio"] if a["action"] != "drop"]
+    if not kept:
+        return []
+    v_src = _first_video_pts(ffprobe, src)
+    v_disc = _first_video_pts(ffprobe, m2ts)
+    if v_src is None or v_disc is None:
+        return ["the picture's first frame could not be found to check the "
+                "sound against"]
+    ends_src = stream_ends(ffprobe, src, deep=("audio",)) or {}
+    ends_disc = stream_ends(ffprobe, m2ts, deep=("audio",)) or {}
+    disc_audio = sorted(i for i, (k, _c, _t) in ends_disc.items()
+                        if k == "audio")
+    out = []
+    for a, di in zip(kept, disc_audio):
+        s_end = (ends_src.get(a["index"]) or (None, None, None))[2]
+        d_end = (ends_disc.get(di) or (None, None, None))[2]
+        if s_end is None or d_end is None:
+            continue
+        off = (d_end - v_disc) - (s_end - v_src)
+        if abs(off) > tol:
+            out.append(f"sound track {a['lang']} {a['codec']} is "
+                       f"{abs(off):.2f} s {'late' if off > 0 else 'early'} "
+                       f"against the picture")
+    return out
+
+
+# ---- Windows' own burner ---------------------------------------------------
+
+# THE WHOLE BURN IS ONE POWERSHELL SCRIPT, run with -EncodedCommand so no path
+# in it needs quoting for a command line. IMAPI2 is a COM API that every
+# Windows since Vista carries, and it is what Explorer burns with; nothing is
+# installed and nothing needs an administrator.
+#
+# The image goes in through an IStream written here in C#, compiled by
+# PowerShell itself, for one reason: it is the only thing IMAPI reads, so it is
+# the only place the burn's progress can be counted. IMAPI's own progress
+# arrives as COM events, and PowerShell runs an event's handler only between
+# commands - after a write that takes an hour has already returned.
+#
+# MEASURED 27 Oct, with no burner attached: MSXML loaded a file through this
+# stream, printing its READ lines, and IMAPI2's Write took it as its IStream
+# argument and answered 0xC0AA0003, "requires a current disc recorder" - its
+# own check of the recorder, past the marshalling of the stream. What has not
+# been run is a write to a blank.
+#
+# Lines it prints, tab separated:
+#   DRIVE  letter  name  writes-bd(0/1)
+#   MEDIA  letter  type  blank(0/1)  free sectors  total sectors
+#   NOMEDIA letter
+#   READ   bytes   total             (while writing)
+#   DONE
+#   ERROR  code    text
+IMAPI_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$mode = '@@MODE@@'
+$want = '@@DRIVE@@'
+$iso = '@@ISO@@'
+$speed = @@SPEED@@
+function Say([string]$k, [string]$v) { [Console]::Out.WriteLine($k + "`t" + $v) }
+try { $master = New-Object -ComObject IMAPI2.MsftDiscMaster2 }
+catch { Say 'ERROR' ("no-imapi`t" + $_.Exception.Message); exit 3 }
+if (-not $master.IsSupportedEnvironment) { exit 0 }
+$chosen = $null
+foreach ($id in $master) {
+  $r = New-Object -ComObject IMAPI2.MsftDiscRecorder2
+  try { $r.InitializeDiscRecorder($id) } catch { continue }
+  $letter = ''
+  foreach ($p in @($r.VolumePathNames)) {
+    if ($p -and $p.Length -ge 2 -and $p[1] -eq ':') { $letter = $p.Substring(0, 1).ToUpper(); break }
+  }
+  if (-not $letter) { continue }
+  $profiles = @($r.SupportedProfiles)
+  $bd = (($profiles -contains 0x41) -or ($profiles -contains 0x43))
+  $name = (($r.VendorId + ' ' + $r.ProductId) -replace '\s+', ' ').Trim()
+  if ($mode -eq 'probe') {
+    Say 'DRIVE' ($letter + "`t" + $name + "`t" + [int]$bd)
+    $f = New-Object -ComObject IMAPI2.MsftDiscFormat2Data
+    $ok = $false
+    try { $f.Recorder = $r; $ok = $f.IsCurrentMediaSupported($r) } catch { $ok = $false }
+    if ($ok) {
+      Say 'MEDIA' ($letter + "`t" + [int]$f.CurrentPhysicalMediaType + "`t" + [int][bool]$f.MediaHeuristicallyBlank + "`t" + [int64]$f.FreeSectorsOnMedia + "`t" + [int64]$f.TotalSectorsOnMedia)
+    } else { Say 'NOMEDIA' $letter }
+    continue
+  }
+  if ($want -and $letter -ne $want) { continue }
+  if (-not $bd) { continue }
+  $chosen = $r; break
+}
+if ($mode -eq 'probe') { exit 0 }
+if ($null -eq $chosen) { Say 'ERROR' 'no-burner'; exit 4 }
+$f = New-Object -ComObject IMAPI2.MsftDiscFormat2Data
+$f.Recorder = $chosen
+$f.ClientName = 'DiscRipper'
+if (-not $f.IsCurrentMediaSupported($chosen)) { Say 'ERROR' 'no-media'; exit 4 }
+$type = [int]$f.CurrentPhysicalMediaType
+if ($type -ne 0x12 -and $type -ne 0x13) { Say 'ERROR' ("not-bd`t" + $type); exit 4 }
+if (-not $f.MediaHeuristicallyBlank) { Say 'ERROR' 'not-blank'; exit 4 }
+$need = [int64][math]::Ceiling((Get-Item -LiteralPath $iso).Length / 2048.0)
+$free = [int64]$f.FreeSectorsOnMedia
+if ($free -lt $need) { Say 'ERROR' ("too-big`t" + $need + "`t" + $free); exit 4 }
+$f.ForceMediaToBeClosed = $true
+if ($speed -gt 0) { $f.SetWriteSpeed([int]($speed * @@SPS@@), $false) }
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+[ComVisible(true)]
+[ClassInterface(ClassInterfaceType.None)]
+public class DrImageStream : IStream, IDisposable {
+  private FileStream fs; private long size; private DateTime last = DateTime.MinValue;
+  public DrImageStream(string path) {
+    fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, FileOptions.SequentialScan);
+    size = fs.Length;
+  }
+  public void Read(byte[] pv, int cb, IntPtr pcbRead) {
+    int total = 0;
+    while (total < cb) { int n = fs.Read(pv, total, cb - total); if (n <= 0) break; total += n; }
+    if (pcbRead != IntPtr.Zero) Marshal.WriteInt32(pcbRead, total);
+    DateTime now = DateTime.UtcNow;
+    if ((now - last).TotalSeconds >= 1.0 || fs.Position >= size) {
+      last = now; Console.Out.WriteLine("READ\t" + fs.Position + "\t" + size);
+    }
+  }
+  public void Seek(long dlibMove, int dwOrigin, IntPtr plibNewPosition) {
+    long p = fs.Seek(dlibMove, (SeekOrigin)dwOrigin);
+    if (plibNewPosition != IntPtr.Zero) Marshal.WriteInt64(plibNewPosition, p);
+  }
+  public void Stat(out System.Runtime.InteropServices.ComTypes.STATSTG pstatstg, int grfStatFlag) {
+    pstatstg = new System.Runtime.InteropServices.ComTypes.STATSTG();
+    pstatstg.type = 2; pstatstg.cbSize = size;
+  }
+  public void Clone(out IStream ppstm) { throw new NotSupportedException(); }
+  public void Commit(int grfCommitFlags) { }
+  public void CopyTo(IStream pstm, long cb, IntPtr pcbRead, IntPtr pcbWritten) { throw new NotSupportedException(); }
+  public void LockRegion(long libOffset, long cb, int dwLockType) { throw new NotSupportedException(); }
+  public void Revert() { }
+  public void SetSize(long libNewSize) { throw new NotSupportedException(); }
+  public void UnlockRegion(long libOffset, long cb, int dwLockType) { throw new NotSupportedException(); }
+  public void Write(byte[] pv, int cb, IntPtr pcbWritten) { throw new NotSupportedException(); }
+  public void Dispose() { if (fs != null) { fs.Dispose(); fs = null; } }
+}
+'@
+$stream = New-Object DrImageStream($iso)
+try {
+  Say 'START' ([string]$need + "`t" + $free)
+  $f.Write($stream)
+  Say 'DONE' ''
+} catch {
+  Say 'ERROR' ("write-failed`t" + ('0x{0:X8}' -f $_.Exception.HResult) + "`t" + $_.Exception.Message)
+  exit 5
+} finally { $stream.Dispose() }
+"""
+
+
+def imapi_script(mode, drive="", iso="", speed=0):
+    """The script with its four blanks filled. Pure."""
+    def q(s):
+        return str(s or "").replace("'", "''")
+    return (IMAPI_SCRIPT.replace("@@MODE@@", q(mode))
+            .replace("@@DRIVE@@", q(str(drive or "").rstrip(":\\").upper()))
+            .replace("@@ISO@@", q(iso))
+            .replace("@@SPEED@@", str(int(speed or 0)))
+            .replace("@@SPS@@", str(BD_SECTORS_PER_SECOND_1X)))
+
+
+def _ps_encoded(script):
+    import base64
+    return base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+
+
+def parse_imapi_lines(text):
+    """{"drives": [...], "error": (code, text) or None, "done": bool}."""
+    drives = {}
+    order = []
+    err_ = None
+    done = False
+    for line in (text or "").splitlines():
+        parts = line.rstrip("\r").split("\t")
+        kind = parts[0].strip()
+        if kind == "DRIVE" and len(parts) >= 4:
+            d = {"letter": parts[1], "name": parts[2],
+                 "writes_bd": parts[3].strip() == "1", "media": None}
+            drives[parts[1]] = d
+            order.append(parts[1])
+        elif kind == "MEDIA" and len(parts) >= 6 and parts[1] in drives:
+            try:
+                drives[parts[1]]["media"] = {
+                    "type": int(parts[2]), "blank": parts[3].strip() == "1",
+                    "free": int(parts[4]), "total": int(parts[5])}
+            except ValueError:
+                pass
+        elif kind == "ERROR":
+            err_ = (parts[1] if len(parts) > 1 else "",
+                    "\t".join(parts[2:]) if len(parts) > 2 else "")
+        elif kind == "DONE":
+            done = True
+    return {"drives": [drives[k] for k in order], "error": err_,
+            "done": done}
+
+
+def burners():
+    """Every drive IMAPI can see, with what is in it. [] if none."""
+    if os.name != "nt":
+        return []
+    rc, out = run([_PS_EXE, "-NoProfile", "-NonInteractive",
+                   "-EncodedCommand", _ps_encoded(imapi_script("probe"))],
+                  mode="capture", readonly=True, timeout=BURNER_QUERY_TIMEOUT,
+                  keep_stderr=False)
+    return parse_imapi_lines(out)["drives"]
+
+
+def pick_burner(settings, letter=None):
+    """The drive to write with: asked for, or the first that writes BD."""
+    want = str(letter or "").rstrip(":\\").upper()
+    if not want:
+        g = str(sget(settings, "general.drive", "auto") or "auto")
+        want = "" if g.lower() == "auto" else g.rstrip(":\\").upper()
+    found = burners()
+    for d in found:
+        if d["writes_bd"] and (not want or d["letter"] == want):
+            return d, found
+    return None, found
+
+
+def _media_blank_bd(d):
+    m = (d or {}).get("media") or {}
+    return bool(m) and m.get("type") in (0x12, 0x13) and m.get("blank")
+
+
+def wait_for_blank(settings, letter, name, need_bytes, poll=10.0):
+    """Hold until a blank Blu-ray big enough is in the burner. The drive
+    dict, or None when there is no drive that writes Blu-ray to wait on.
+
+    Each look is one IMAPI query, which asks the drive what it holds; ten
+    seconds apart is often enough to notice a tray closing and rare enough
+    not to keep a drive that is spinning a blank up from settling.
+    """
+    said = None
+    try:
+        while True:
+            d, found = pick_burner(settings, letter)
+            if d is None:
+                err("No drive here writes Blu-ray"
+                    + (f" (looked for {letter}:)" if letter else "")
+                    + ". Seen: " + (", ".join(
+                        f"{x['letter']}: {x['name']}" for x in found)
+                        or "no drives at all") + ".")
+                return None
+            if _media_blank_bd(d):
+                if d["media"]["free"] * SECTOR >= need_bytes:
+                    return d
+                say_now = ("small", d["media"]["free"])
+                if said != say_now:
+                    warn(f"The blank in {d['letter']}: holds "
+                         f"{human_size(d['media']['free'] * SECTOR)} and "
+                         f"{name} needs {human_size(need_bytes)}. Put in a "
+                         f"bigger one.")
+                    said = say_now
+            elif d.get("media") and said != "used":
+                warn(f"The disc in {d['letter']}: is not a blank BD-R or "
+                     f"BD-RE. Put a blank in for {name}.")
+                waiting_on_user(f"Put a blank Blu-ray in for {name}",
+                                attention=True)
+                said = "used"
+            elif not d.get("media") and said != "wait":
+                info(f"Waiting for a blank Blu-ray in {d['letter']}: for "
+                     f"{name}")
+                waiting_on_user(f"Put a blank Blu-ray in for {name}",
+                                attention=True)
+                alert(settings, "needs_answer",
+                      f"Put a blank Blu-ray in for {name}",
+                      f"{APP} - waiting for a blank disc")
+                said = "wait"
+            if cancel_requested():
+                raise Cancelled()
+            time.sleep(poll)
+    finally:
+        waiting_on_user("")
+
+
+def burn_image(settings, letter, iso, speed=0):
+    """Write the image. True when IMAPI says it is done."""
+    size = Path(iso).stat().st_size
+    prog = Progress(f"burning {Path(iso).stem}"[:44], settings=settings,
+                    total_bytes=size, use_job_total=False, cues=False)
+    prog.header()
+
+    def parse(line):
+        parts = line.split("\t")
+        if parts[0] == "READ" and len(parts) >= 3:
+            try:
+                done, total = int(parts[1]), int(parts[2])
+            except ValueError:
+                return
+            prog.update(done / float(total or 1), done=done, total=total)
+    try:
+        rc, out = run([_PS_EXE, "-NoProfile", "-NonInteractive",
+                       "-EncodedCommand",
+                       _ps_encoded(imapi_script("write", letter, iso,
+                                                speed))],
+                      mode="stream", parser=parse)
+    finally:
+        prog.done()
+    got = parse_imapi_lines(out)
+    if got["done"] and rc == 0:
+        return True
+    code, text = got["error"] or ("", "")
+    explain = {
+        "no-burner": "no drive that writes Blu-ray was found",
+        "no-media": "there is no disc in the burner",
+        "not-blank": "the disc in the burner is not blank",
+        "not-bd": "the disc in the burner is not a BD-R or BD-RE",
+        "too-big": "the image is bigger than the disc",
+        "no-imapi": "Windows' disc burning service is not available",
+    }.get(code, "")
+    err(f"The burn did not finish: {explain or code or 'exit ' + str(rc)}"
+        + (f" ({text})" if text else ""))
+    riplog("burn_failed", code=code, text=text[:200], rc=rc)
+    return False
+
+
+def verify_burn(settings, letter, iso, wait_s=180):
+    """Read the disc back and compare it with the image, byte for byte.
+
+    Not a checksum of the disc against a checksum of the image, because a
+    checksum says only THAT they differ; this says where, which is what
+    decides whether the disc is worth keeping.
+    """
+    size = Path(iso).stat().st_size
+    read = None
+    t0 = time.time()
+    while time.time() - t0 < wait_s:
+        read, total = raw_reader(letter)
+        if read is not None and total >= size:
+            break
+        if read is not None:
+            read.close()
+            read = None
+        if cancel_requested():
+            raise Cancelled()
+        time.sleep(3)
+    if read is None:
+        err(f"{letter}: did not offer the burned disc back for reading.")
+        return False
+    prog = Progress(f"checking {Path(iso).stem}"[:44], settings=settings,
+                    total_bytes=size, use_job_total=False, cues=False)
+    prog.header()
+    chunk = 1 << 21
+    bad = 0
+    first_bad = None
+    done = 0
+    try:
+        with open(iso, "rb") as fh:
+            while done < size:
+                want = min(chunk, size - done)
+                a = fh.read(want)
+                try:
+                    b = read(done, want)
+                except OSError:
+                    b = b""
+                if a != b[:len(a)]:
+                    bad += 1
+                    if first_bad is None:
+                        first_bad = done
+                done += want
+                prog.update(done / float(size), done=done, total=size)
+                if cancel_requested():
+                    raise Cancelled()
+    finally:
+        prog.done()
+        read.close()
+    if bad:
+        err(f"The disc differs from the image in {bad} of "
+            f"{(size + chunk - 1) // chunk} 2 MiB blocks, the first at "
+            f"{human_size(first_bad)}.")
+        riplog("burn_verify", ok=False, bad_blocks=bad, first=first_bad)
+        return False
+    ok(f"The disc matches the image: {human_size(size)} read back.")
+    riplog("burn_verify", ok=True, bytes=size)
+    return True
+
+
+# ---- one film to one disc --------------------------------------------------
+
+
+def _same_path(a, b):
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except OSError:
+        return os.path.normcase(str(a)) == os.path.normcase(str(b))
+
+
+def burn_out_dir(settings, out=None):
+    """Where the work and the image go: --out, else burn.out_dir."""
+    if out:
+        return Path(os.path.expandvars(os.path.expanduser(str(out))))
+    return out_dir_for(settings, "burn")
+
+
+def _run_engine(cmd, label, settings, seconds, kind="ffmpeg"):
+    prog = Progress(label[:44], settings=settings, show_header=False,
+                    use_job_total=False, cues=False)
+    prog.header()
+    try:
+        parser = (tsmuxer_parser(prog) if kind == "tsmuxer"
+                  else ffmpeg_time_parser(prog, seconds or 1.0))
+        rc, out = run(cmd, mode="stream", parser=parser)
+    finally:
+        prog.done()
+    return rc, out
+
+
+def _start_seconds(st):
+    try:
+        return float((st or {}).get("start_time"))
+    except (TypeError, ValueError):
+        return None
+
+
+def burn_timeshift_ms(audio_st, video_start):
+    """How far after the picture this track starts, in whole ms. Pure."""
+    a = _start_seconds(audio_st)
+    if a is None or video_start is None:
+        return 0
+    return int(round((a - float(video_start)) * 1000.0))
+
+
+def _free_bytes(folder):
+    """Free space on the volume a folder is (or will be) on, or None."""
+    at = Path(folder)
+    for cand in (at, *at.parents):
+        try:
+            return shutil.disk_usage(str(cand)).free
+        except OSError:
+            continue
+    return None
+
+
+def _drive_kind(folder):
+    """"removable", "network" or "" for the drive a folder is on."""
+    if os.name != "nt":
+        return ""
+    try:
+        root = Path(folder).resolve().anchor or str(folder)[:3]
+        kind = ctypes.windll.kernel32.GetDriveTypeW(str(root))
+    except (OSError, AttributeError, ValueError):
+        return ""
+    return {2: "removable", 4: "network"}.get(int(kind), "")
+
+
+# The containers tsMuxeR reads a track straight out of, by ffprobe's name.
+# Anything else - AVI, say - has its copied tracks refused before a minute is
+# spent converting the rest.
+TSMUXER_CONTAINERS = ("matroska", "webm", "mov", "mp4", "mpegts", "mpeg")
+
+
+def burn_survey(settings, src, opts):
+    """Plan one film and say everything about it, converting nothing.
+
+    Returns a context for burn_make: "ok" says whether it can be made at all,
+    "warnings" what somebody has to know before it is. Every question - an
+    image to overwrite, a disc too small, a picture to be re-encoded - is
+    found here, so a run of several films asks them all at its start and not
+    at the third film's, hours later, with nobody there.
+    """
+    ffprobe = find_tool("ffprobe", settings)
+    ffmpeg = find_tool("ffmpeg", settings)
+    tsmuxer = find_tool("tsmuxer", settings)
+    src = Path(src)
+    name = sanitize_component(prettify_label(src.stem)) or "Blu-ray"
+    ctx = {"src": src, "name": name, "ok": False, "warnings": [],
+           "ffprobe": ffprobe, "ffmpeg": ffmpeg, "tsmuxer": tsmuxer}
+    probe = ffprobe_streams(ffprobe, src)
+    if not probe:
+        err(f"{src.name} could not be read by ffprobe.")
+        return ctx
+    st = burn_video_stream(probe)
+    fmt = burn_format_for(st, opts.get("format", "auto"))
+    seconds = chapter_film_end(ffprobe, src) or media_duration(ffprobe, src)
+    if seconds <= 0:
+        err(f"The length of {src.name} could not be read.")
+        return ctx
+    want_enc = str(sget(settings, "burn.encoder", "auto") or "auto").lower()
+    encoder = "gpu" if (want_enc != "cpu" and detect_hw(
+        ffmpeg, "x265" if fmt == "uhd" else "x264") == "nvenc") else "cpu"
+    if want_enc == "gpu" and encoder != "gpu":
+        ctx["warnings"].append("burn.encoder is gpu, and no NVIDIA encoder "
+                               "will run here: anything encoded is encoded "
+                               "on the processor")
+    # SIZES AND THE PICTURE'S PACKETS, read once and only when needed: a
+    # picture that is going to be encoded anyway has no buffer to check, and
+    # a file carrying mkvmerge's byte counts needs no census for its sizes.
+    copyable = st is not None and not burn_video_copy_refusal(
+        st, fmt, burn_rate_of(st))
+    untagged = any(not _stream_bytes_tag(s, seconds)
+                   for s in probe.get("streams") or ()
+                   if s.get("codec_type") in ("video", "audio", "subtitle"))
+    sizes, vpk = {}, []
+    if st is not None and (copyable or untagged):
+        info(f"Measuring every track of {src.name}")
+        sizes, vpk = stream_packet_census(ffprobe, src, st.get("index"))
+        if not copyable:
+            vpk = []
+    # WHICH DISC. A blank in the burner answers it. Otherwise the setting,
+    # and otherwise the smallest disc that takes the film as it is - or, for
+    # a picture that has to be encoded anyway, the smallest on which it keeps
+    # BURN_GOOD_BPS.
+    want = str(opts.get("disc") or "auto")
+    to_disc = not opts.get("iso_only") and not opts.get("plan_only")
+    burner, found = None, []
+    if not opts.get("iso_only"):
+        burner, found = pick_burner(settings, opts.get("drive"))
+    if burner is None and to_disc:
+        err("No drive here writes Blu-ray"
+            + (f" (looked for {opts.get('drive')})"
+               if opts.get("drive") else "")
+            + ". Seen: " + (", ".join(f"{x['letter']}: {x['name']}"
+                                      for x in found)
+                            or "no drives at all")
+            + ". --iso makes the image without one.")
+        return ctx
+    media = (burner or {}).get("media") or {}
+    blank = _media_blank_bd(burner)
+    if blank and want in ("", "auto"):
+        capacity = media["free"] * SECTOR
+        info(f"{burner['letter']}: holds a blank "
+             f"{burn_disc_for_sectors(media['total'])[1]}, "
+             f"{human_size(capacity)} free")
+    else:
+        def good(cap):
+            p = burn_plan(probe, fmt, cap, seconds, sizes, None, encoder,
+                          vpk)
+            if p["refuse"]:
+                return False
+            pv = p["video"]
+            if pv["action"] in ("copy", "strip"):
+                return True
+            return pv["bps"] >= dict(BURN_GOOD_BPS)[
+                _lines_class(pv["frame"][1])]
+        capacity = burn_disc_named(burn_pick_disc(good, want, fmt))[2] \
+            * SECTOR
+    plan = burn_plan(probe, fmt, capacity, seconds, sizes, None, encoder,
+                     vpk)
+    planned = burn_disc_for_sectors(capacity // SECTOR)[1]
+    w = ctx["warnings"]
+    # THE BURNER AND ITS BLANK, said now rather than found at the end - and
+    # in a plan as well, which is when somebody is deciding what to put in.
+    if burner and not opts.get("iso_only"):
+        if not media:
+            plan["notes"].append(f"there is no disc in {burner['letter']}: "
+                                 f"yet - the plan is for a {planned}, and "
+                                 f"the burn waits for one")
+        elif not blank:
+            w.append(f"the disc in {burner['letter']}: is not a blank BD-R "
+                     f"or BD-RE - the burn will wait for one")
+        elif media["free"] * SECTOR < plan["iso_bytes"]:
+            w.append(f"the blank in {burner['letter']}: holds "
+                     f"{human_size(media['free'] * SECTOR)} and this needs "
+                     f"{human_size(plan['iso_bytes'])} - put a {planned} in "
+                     f"before the burn, or --disc auto plans for the blank "
+                     f"that is there")
+    if capacity > BURN_DISCS[1][2] * SECTOR and not (
+            blank and media.get("total", 0) > BURN_DISCS[1][2]):
+        w.append(f"a {planned} needs a drive that writes BD-R XL - check "
+                 f"yours does before the film is converted for one")
+    if fmt == "uhd":
+        w.append("an Ultra HD Blu-ray plays only on a 4K Blu-ray player, "
+                 "and a burned one only on a 4K player that accepts it; try "
+                 "one disc before burning more. --format bd makes a 1080p "
+                 "disc every Blu-ray player reads")
+        if capacity <= BURN_DISCS[0][2] * SECTOR:
+            w.append("Ultra HD Blu-ray is defined for 50, 66 and 100 GB "
+                     "discs, and some 4K players refuse a single-layer one")
+    w.extend(plan["warnings"])
+    plan["warnings"] = w
+    ctx.update(probe=probe, st=st, fmt=fmt, seconds=seconds, plan=plan,
+               burner=burner, capacity=capacity, to_disc=to_disc)
+    say("")
+    header(f"Burning {src.name}")
+    say_burn_plan(name, plan)
+    riplog("burn_plan", film=src.name, format=fmt, capacity=capacity,
+           iso_bytes=plan["iso_bytes"],
+           video=(plan["video"] or {}).get("action"),
+           video_bps=(plan["video"] or {}).get("bps"),
+           warnings=len(w), refuse=plan["refuse"])
+    if plan["refuse"]:
+        err(f"{src.name} cannot go onto this disc: {plan['refuse']}.")
+        return ctx
+    if opts.get("plan_only"):
+        ctx["ok"] = True
+        return ctx
+    if not tsmuxer:
+        err("tsMuxeR lays the disc out and was not found. Run "
+            "'discripper setup'.")
+        return ctx
+    v = plan["video"]
+    copied = (v["action"] == "copy"
+              or any(a["action"] == "copy" for a in plan["audio"])
+              or any(s["action"] == "copy" for s in plan["subs"]))
+    kinds = str((probe.get("format") or {}).get("format_name") or "")
+    if copied and kinds and not any(k in kinds.split(",")
+                                    for k in TSMUXER_CONTAINERS):
+        err(f"{src.name} is a {kinds} file, which tsMuxeR cannot take a "
+            f"track out of. Remux it to MKV first, which re-encodes "
+            f"nothing: ffmpeg -i \"{src.name}\" -map 0 -c copy "
+            f"\"{src.stem}.mkv\"")
+        return ctx
+    out_dir = burn_out_dir(settings, opts.get("out"))
+    iso = out_dir / f"{name}.iso"
+    # NOT THE FILM. The image is written beside the work and the work is
+    # deleted afterwards, so neither may be the film or hold it.
+    if _same_path(iso, src) or _same_path(out_dir / f"{name}.part.iso", src):
+        err(f"{iso} is {src.name} itself. Pass --out with another folder.")
+        return ctx
+    if iso.exists() and not (ASSUME_YES
+                             or ask_yn(f"{iso.name} exists. Overwrite?",
+                                       False)):
+        info(f"{iso.name} was left as it is. Pass --out with another "
+             f"folder, or --yes to overwrite it.")
+        return ctx
+    conv = (plan.get("video_bytes", 0) if v["action"] != "copy" else 0) \
+        + sum(a["bytes"] for a in plan["audio"]
+              if a["action"] in ("ac3", "lpcm"))
+    ctx.update(out_dir=out_dir, iso=iso, need=conv + plan["iso_bytes"])
+    kind = _drive_kind(out_dir)
+    if kind:
+        w.append(f"the work and the image go to a {kind} drive "
+                 f"({out_dir.anchor}): converting there is slower, and a "
+                 f"burn read from it can fall behind the burner")
+    ctx["ok"] = True
+    return ctx
+
+
+def burn_make(settings, ctx, opts):
+    """Convert, lay out, check and burn one surveyed film. "burned",
+    "image", or "" when it did not happen."""
+    ffprobe, ffmpeg, tsmuxer = ctx["ffprobe"], ctx["ffmpeg"], ctx["tsmuxer"]
+    src, name, plan, st = ctx["src"], ctx["name"], ctx["plan"], ctx["st"]
+    out_dir, iso, seconds = ctx["out_dir"], ctx["iso"], ctx["seconds"]
+    if not check_space(out_dir, ctx["need"], f"the image of {src.name}"):
+        return ""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # A FOLDER OF ITS OWN, made new, so deleting it afterwards can only ever
+    # delete what this run put there.
+    tmp_work = Path(tempfile.mkdtemp(prefix=f"{name[:40]} - burn work - ",
+                                     dir=str(out_dir)))
+    note_scratch(tmp_work, "burn work folder")
+    tmp_iso = out_dir / f"{name}.part.iso"
+    try:
+        made = _burn_author(settings, src, ctx["probe"], st, plan, tmp_work,
+                            tmp_iso, name, seconds, ffmpeg, ffprobe,
+                            tsmuxer)
+    finally:
+        force_rmtree(tmp_work)
+        forget_scratch(tmp_work)
+    if not made:
+        # Half an image is nothing anybody can use, and it can be 100 GB.
+        try:
+            tmp_iso.unlink()
+        except OSError:
+            pass
+        forget_scratch(tmp_iso)
+        return ""
+    # The picture's own last frame, measured from its first: what a
+    # playlist's length is. The container's length is its longest stream.
+    # stream_ends and not film_seconds, which is a floor short by up to a
+    # GOP.
+    _v0 = _start_seconds(st) or 0.0
+    _v1 = ((stream_ends(ffprobe, src, deep=("video",)) or {}).get(
+        st.get("index")) or (None, None, None))[2]
+    _f = _rate_frac(burn_rate_of(st))
+    picture = ((float(_v1) - _v0 + (1.0 / float(_f) if _f else 0.0))
+               if _v1 is not None else seconds)
+    found = {}
+    problems = burn_check_image(ffprobe, tmp_iso, plan, picture,
+                                ctx["capacity"], ffmpeg, src, found=found)
+    peak = found.get("read_peak")
+    riplog("burn_image", bytes=tmp_iso.stat().st_size,
+           problems=problems[:5],
+           read_peak_bps=int(peak[0]) if peak else None,
+           read_peak_at=round(peak[1], 1) if peak else None)
+    if problems:
+        for p in problems:
+            err("    " + _sentence(p))
+        err(f"The image of {name} is not a disc that will play; "
+            f"{tmp_iso.name} is left for inspection.")
+        forget_scratch(tmp_iso)
+        return ""
+    tmp_iso.replace(iso)
+    forget_scratch(tmp_iso)
+    ok(f"{iso.name}: {human_size(iso.stat().st_size)}, "
+       f"{burn_format_name(ctx['fmt'])}, {human_time(seconds)}.")
+    # Not a fault, so not a refusal: no setting changes how tsMuxeR packs a
+    # frame, and whether a player minds is what a played disc shows. Said so
+    # that the moment is known when one is played.
+    system = _system_bps(ctx["fmt"], ctx["capacity"])
+    if peak and peak[0] > system:
+        warn(f"In its busiest second, {human_time(peak[1])} in, the disc "
+             f"asks to be read at {peak[0] / 1e6:.1f} Mb/s, and "
+             f"{burn_format_name(ctx['fmt'])} is made to be read at "
+             f"{system / 1e6:.0f}: tsMuxeR hands each frame over in its own "
+             f"moment instead of spreading it out ahead, and this picture is "
+             f"busy enough there to go over. A player may pause at that "
+             f"point - play it on the first disc before burning more like "
+             f"it.")
+    if not ctx["to_disc"]:
+        info(f"The image is at {iso}. Nothing was burned.")
+        return "image"
+    d = wait_for_blank(settings, ctx["burner"]["letter"], name,
+                       iso.stat().st_size)
+    if d is None:
+        info(f"The image is kept at {iso}.")
+        return "image"
+    letter = d["letter"]
+    riplog("burn_start", drive=letter, bytes=iso.stat().st_size,
+           blank=d["media"])
+    if not burn_image(settings, letter, str(iso), opts.get("speed", 0)):
+        info(f"The image is kept at {iso}.")
+        return ""
+    ok(f"{name} is burned in {letter}:.")
+    verified = True
+    if opts.get("verify", True):
+        verified = verify_burn(settings, letter, str(iso))
+    if verified and not opts.get("keep"):
+        try:
+            iso.unlink()
+        except OSError:
+            pass
+    elif not verified:
+        info(f"The image is kept at {iso}, to burn again.")
+    if sget(settings, "general.eject_after", True):
+        eject_drive(letter)
+    return "burned" if verified else ""
+
+
+def _burn_author(settings, src, probe, st, plan, tmp_work, tmp_iso, name,
+                 seconds, ffmpeg, ffprobe, tsmuxer):
+    """Convert what has to be converted and lay the disc out. True when the
+    image exists; it has not been checked yet."""
+    v = plan["video"]
+    vpath, vtrack = src, None
+    # Where every track of the film ends, once, for checking what is
+    # converted against - see converted_whole.
+    src_ends = {}
+    if v["action"] == "encode" or any(a["action"] in ("ac3", "lpcm")
+                                      for a in plan["audio"]):
+        src_ends = {i: t for i, (_k, _c, t)
+                    in (stream_ends(ffprobe, src) or {}).items()}
+    if v["action"] == "strip":
+        vpath = tmp_work / "video.hevc"
+        rc, out = _run_engine(burn_strip_command(ffmpeg, src, v, vpath),
+                              "picture, HDR10 layer", settings, seconds)
+        if rc != 0 or not vpath.exists():
+            log_ffmpeg_tail(out)
+            err("The picture could not be copied out.")
+            return False
+    elif v["action"] == "encode":
+        vpath, vtrack = tmp_work / "video.mkv", 1
+        engine = burn_video_encoder(settings, ffmpeg, v)
+        if not _burn_encode(settings, ffmpeg, ffprobe, src, st, v, vpath,
+                            engine, seconds, tmp_work,
+                            src_ends.get(v["index"])):
+            return False
+    by_index = {s.get("index"): s for s in probe.get("streams") or ()}
+    arows = []
+    for n, a in enumerate(plan["audio"]):
+        if a["action"] == "drop":
+            continue
+        if a["action"] == "copy":
+            arows.append((a, src, None))
+            continue
+        apath = tmp_work / f"audio{n + 1}.mka"
+        a["src_rate"] = int(by_index.get(a["index"], {}).get("sample_rate")
+                            or 0)
+        rc, out = _run_engine(burn_audio_command(ffmpeg, src, a, apath),
+                              f"sound {n + 1} to "
+                              + ("LPCM" if a["action"] == "lpcm" else "AC-3"),
+                              settings, seconds)
+        want_end = src_ends.get(a["index"])
+        good, got = (converted_whole(ffprobe, apath, want_end)
+                     if rc == 0 else (False, 0.0))
+        if not good:
+            log_ffmpeg_tail(out)
+            err(f"Sound track {n + 1} did not convert whole"
+                + (f": it ends at {human_time(got)} and the film's at "
+                   f"{human_time(want_end or 0)}." if got else "."))
+            return False
+        arows.append((a, apath, 1))
+    srows = []
+    for n, s in enumerate(plan["subs"]):
+        if s["action"] == "drop":
+            continue
+        if s["action"] == "copy":
+            srows.append((s, src))
+            continue
+        spath = tmp_work / f"subtitle{n + 1}.srt"
+        rc, _out = run(burn_subtitle_command(ffmpeg, src, s, spath),
+                       mode="capture")
+        if rc != 0 or not spath.exists() or spath.stat().st_size == 0:
+            warn(f"Subtitle track {n + 1} ({s['lang']}) could not be read as "
+                 f"text; it is left off.")
+            s["action"] = "drop"
+            continue
+        srows.append((s, spath))
+    # TRACK NUMBERS for whatever is taken straight out of the film.
+    ids = {}
+    if v["action"] == "copy" or any(p == src for _a, p, _t in arows) \
+            or any(p == src for _s, p in srows):
+        ids = burn_track_ids(probe, tsmuxer_tracks(tsmuxer, src))
+        if ids is None:
+            err(f"tsMuxeR numbers the tracks of {src.name} differently from "
+                f"ffprobe, and a track given by the wrong number is the "
+                f"wrong track.")
+            return False
+    fps = str(v["rate_out"] or "23.976")
+    fr = tuple(int(x) for x in v["frame"])
+    codec_out = v.get("codec_out") or v["codec"]
+    vparams = ["insertSEI", "contSPS"] if codec_out == "h264" else []
+    if v["action"] == "strip":
+        vparams.append(f"fps={fps}")
+    rows = [("video", dict(TSMUXER_CODECS).get(codec_out), vpath,
+             vtrack if v["action"] == "encode" else
+             None if v["action"] == "strip" else ids.get(v["index"]),
+             vparams + [f"lang={_lang_of(st)}"])]
+    v_start = _start_seconds(st)
+    for i, (a, apath, atrack) in enumerate(arows):
+        codec = ("A_LPCM" if a["action"] == "lpcm" else "A_AC3"
+                 if a["action"] == "ac3" else
+                 dict(TSMUXER_CODECS).get(a["codec"]))
+        params = [f"lang={a['lang']}"] + (["default"] if i == 0 else [])
+        # WHERE THE SOUND STARTS AGAINST THE PICTURE, said out loud. tsMuxeR
+        # starts every track it is given at its first packet - MEASURED 27
+        # Oct, a file whose sound began 0.5 s after its picture came out of
+        # it with the two starting together and the sound ending 0.5 s
+        # early, copied and converted tracks alike. Its own listing reports
+        # "Stream delay: 500" and only its GUI turns that into a timeshift.
+        # Measured off the film, which both kinds of track keep: ffmpeg
+        # writes a converted track on the film's own clock.
+        shift = burn_timeshift_ms(by_index.get(a["index"]), v_start)
+        if shift:
+            params.append(f"timeshift={shift}ms")
+        rows.append(("audio", codec, apath,
+                     atrack if atrack else ids.get(a["index"]), params))
+    # Subtitles are drawn for a 1920x1080 canvas on a 4K disc too: an Ultra
+    # HD Blu-ray's graphics plane is 1080 lines and the player scales it.
+    sub_w, sub_h = (1920, 1080) if fr[1] >= 1080 else fr
+    forced_done = False
+    for s, spath in srows:
+        if s["action"] == "srt":
+            rows.append(("subtitle", "S_TEXT/UTF8", spath, None, [
+                'font-name="Arial"', f"font-size={int(sub_h * 0.06)}",
+                "font-color=0xffffffff", "font-border=5",
+                f"bottom-offset={int(sub_h * 0.025)}", f"fps={fps}",
+                f"video-width={sub_w}", f"video-height={sub_h}",
+                f"lang={s['lang']}"]))
+            continue
+        # The size the disc's subtitles are drawn for. tsMuxeR rescales a
+        # PGS track whose own canvas differs - a 1080p film's subtitles on
+        # the 720p picture a 50p source becomes - and only when told the
+        # size: a disc whose subtitle canvas is not its picture's is out of
+        # the format.
+        params = [f"fps={fps}", f"video-width={sub_w}",
+                  f"video-height={sub_h}", f"lang={s['lang']}"]
+        # A forced track is the one a player should turn on by itself: it
+        # holds only the lines that are not in the film's own language.
+        if s.get("forced") and not forced_done:
+            params.append("default=all")
+            forced_done = True
+        rows.append(("subtitle", "S_HDMV/PGS", spath, ids.get(s["index"]),
+                     params))
+    marks = [c for c, _n in chapters_of(ffprobe, src)]
+    meta = tmp_work / "disc.meta"
+    meta.write_text(tsmuxer_meta(plan, rows, marks, name), encoding="utf-8",
+                    newline="\n")
+    log("tsMuxeR meta:\n" + meta.read_text(encoding="utf-8"))
+    note_scratch(tmp_iso, "half-written disc image")
+    rc, out = _run_engine([str(tsmuxer), str(meta), str(tmp_iso)],
+                          f"laying out {name}", settings, seconds,
+                          kind="tsmuxer")
+    if rc != 0 or "Mux successful complete" not in (out or "") \
+            or not tmp_iso.exists():
+        for line in (out or "").splitlines()[-12:]:
+            if line.strip() and "% complete" not in line:
+                info("    " + line.strip())
+        err("tsMuxeR could not lay the disc out.")
+        return False
+    return True
+
+
+def _burn_encode(settings, ffmpeg, ffprobe, src, st, v, out, engine, seconds,
+                 work, src_end=None):
+    """Encode the picture, and check it is the whole film. Two passes on the
+    processor; the GPU's own multipass inside one."""
+    label = (f"picture to {dict(CODEC_SHOWN).get(v['codec_out'], '')} "
+             f"{v['frame'][0]}x{v['frame'][1]}")
+    info(f"Encoding the picture on the "
+         f"{'GPU' if engine == 'nvenc' else 'processor'} at "
+         f"{v['bps'] / 1e6:.1f} Mb/s")
+    hw = str(sget(settings, "video.hw_decode", "auto") or "auto").lower()
+    if engine == "cpu":
+        passlog = work / "pass"
+        for n in (1, 2):
+            rc, outp = _run_engine(
+                burn_video_command(ffmpeg, src, st, v, out, engine, n,
+                                   passlog, hw),
+                f"{label}, pass {n} of 2", settings, seconds)
+            if rc != 0:
+                log_ffmpeg_tail(outp)
+                err(f"Pass {n} of the picture encode failed.")
+                return False
+    else:
+        rc, outp = _run_engine(
+            burn_video_command(ffmpeg, src, st, v, out, engine, 0, None, hw),
+            label, settings, seconds)
+        if rc != 0:
+            log_ffmpeg_tail(outp)
+            err("The picture encode failed.")
+            return False
+    good, got = converted_whole(ffprobe, out, src_end)
+    if not good:
+        err(f"The encoded picture ends at {human_time(got)} where the film's "
+            f"picture ends at {human_time(src_end or 0)}.")
+        return False
+    return True
+
+
+def converted_whole(ffprobe, out, src_end, tol=1.0):
+    """(ok, end): does the one track in `out` end where the film's own did?
+
+    TRACK AGAINST TRACK, never against the film's length. MEASURED 27 Oct on
+    the whole Fellowship: the encoded picture ran 2:58:24 against a film of
+    2:58:25 and was refused - correctly encoded, because the film's OWN
+    picture ends at 10704.07 s and its DTS at 10705.12, and the container's
+    length is whichever stream is longest. Both sides are last timestamps,
+    and a converted track keeps the film's clock, so they compare directly.
+    """
+    got = ((stream_ends(ffprobe, out) or {}).get(0) or (None, None, None))[2]
+    if got is None or src_end is None:
+        return False, float(got or 0.0)
+    return abs(float(got) - float(src_end)) <= tol, float(got)
+
+
+def cmd_burn(settings, ns):
+    """Make a Blu-ray of each file given, one disc per file, in order.
+
+    EVERY FILM IS PLANNED BEFORE ANY IS MADE. The questions a burn can raise
+    - a disc too small, a picture re-encoded, a 4K disc for a player that may
+    not take it - are asked once, together, at the start, rather than one at
+    a time as each film comes up, by which point an unattended run has
+    nobody to answer them.
+    """
+    files = [Path(f) for f in (getattr(ns, "files", None) or [])]
+    if not files:
+        err("Name at least one file to burn.")
+        return 1
+    for f in files:
+        if not f.is_file():
+            err(f"{f} is not a file.")
+            return 1
+    if not find_tool("ffprobe", settings) or not find_tool("ffmpeg", settings):
+        err("ffmpeg and ffprobe are both needed. Run 'discripper setup'.")
+        return 1
+    speed = getattr(ns, "burn_speed", None)
+    opts = {
+        "format": getattr(ns, "burn_format", None)
+        or sget(settings, "burn.format", "auto"),
+        "disc": getattr(ns, "burn_disc", None)
+        or sget(settings, "burn.disc", "auto"),
+        "iso_only": bool(getattr(ns, "iso", False)),
+        "plan_only": bool(getattr(ns, "plan", False)),
+        "drive": getattr(ns, "drive", None),
+        "speed": int(speed if speed is not None
+                     else sget(settings, "burn.speed", 0) or 0),
+        "verify": not getattr(ns, "no_verify", False)
+        and bool(sget(settings, "burn.verify", True)),
+        "keep": bool(getattr(ns, "keep_image", False))
+        or bool(sget(settings, "burn.keep_image", False)),
+        "out": getattr(ns, "out", None),
+    }
+    # The window asks its own question before it starts this, and --yes
+    # has answered it on the command line. Warnings are another matter: the
+    # window cannot know them until the plan exists, so they are asked about
+    # here whatever started the run - unless --yes said go regardless, or
+    # the wizard has just shown this same plan and been told to go on.
+    confirmed = ASSUME_YES or bool(getattr(ns, "yes", False))
+    accepted = ASSUME_YES or bool(getattr(ns, "accept_warnings", False))
+    if not opts["plan_only"]:
+        riplog_start(label=prettify_label(files[0].stem), kind="burn",
+                     drive=str(opts["drive"] or ""), mode=str(opts["format"]),
+                     settings=settings)
+    results = []
+    try:
+        plans = [burn_survey(settings, f, opts) for f in files]
+        ready = [c for c in plans if c["ok"]]
+        if opts["plan_only"]:
+            return 0 if len(ready) == len(files) else 1
+        if not ready:
+            # Planning measures every film first, which can be long enough
+            # to have walked off.
+            alert(settings, "failure",
+                  f"none of {_plural(len(files), 'film')} can be made",
+                  f"{APP} - burning failed")
+            return 1
+        if len(ready) < len(files):
+            warn(f"{len(files) - len(ready)} of {len(files)} cannot be made "
+                 f"and are skipped: "
+                 + ", ".join(c["src"].name for c in plans if not c["ok"])
+                 + ".")
+        # THE RUN'S OWN ROOM, not just one film's: images that are kept pile
+        # up, so a run of several needs all of them at once.
+        keeps = opts["iso_only"] or opts["keep"]
+        need = (sum(c["plan"]["iso_bytes"] for c in ready)
+                + max(c["need"] - c["plan"]["iso_bytes"] for c in ready)
+                if keeps else max(c["need"] for c in ready))
+        free = _free_bytes(ready[0]["out_dir"])
+        if len(ready) > 1 and free is not None and need > free:
+            ready[-1]["warnings"].append(
+                f"the {len(ready)} films need {human_size(need)} of work "
+                f"and images at once and {ready[0]['out_dir'].anchor} has "
+                f"{human_size(free)} free - the run will stop when it fills")
+        said = [(c["name"], w) for c in ready for w in c["warnings"]]
+        if said and not accepted:
+            say("")
+            lines = [f"  {n}: {w}" if len(ready) > 1 else f"  - {w}"
+                     for n, w in said]
+            more = len(lines) - 8
+            q = ("Before anything is converted:" + chr(10)
+                 + chr(10).join(lines[:8])
+                 + (chr(10) + f"  ...and {more} more, above" if more > 0
+                    else "")
+                 + chr(10) + "Go ahead anyway?")
+            # Planning several films measures each one first, which can be
+            # minutes - long enough to have walked off before this is asked.
+            alert(settings, "needs_answer",
+                  f"{len(said)} warning(s) to answer before burning",
+                  f"{APP} - waiting for an answer")
+            if not ask_yn(q, False):
+                info("Nothing was converted.")
+                return 1
+        elif not confirmed and not ask_yn("Go ahead?", True):
+            return 1
+        for c in ready:
+            results.append(burn_make(settings, c, opts))
+    finally:
+        if not opts["plan_only"]:
+            riplog_finish(outcome=",".join(r or "failed" for r in results)
+                          or "not started")
+    good = [r for r in results if r]
+    if len(files) > 1:
+        say("")
+        info(f"{len(good)} of {len(files)} done.")
+    if good:
+        alert(settings, "all_done", f"{len(good)} disc(s) made",
+              f"{APP} - burning finished")
+    if len(good) < len(files):
+        alert(settings, "failure",
+              f"{len(files) - len(good)} of {len(files)} not made",
+              f"{APP} - burning failed")
+    return 0 if len(good) == len(files) else 1
 
 
 # ---------------------------------------------------------------------------
@@ -37946,6 +44745,12 @@ SETTING_CHOICES = {
     "video.crf_metric": ("auto",) + tuple(QUALITY_METRICS),
     "video.extra_surround": ("off", "eac3", "ac3"),
     "data.mode": ("iso", "copy"),
+    # The burn's own tables, so the picker cannot offer what the plan does
+    # not know: the disc sizes are BURN_DISCS, the speeds BURN_SPEEDS.
+    "burn.format": BURN_FORMATS,
+    "burn.disc": ("auto",) + tuple(k for k, _l, _s in BURN_DISCS),
+    "burn.speed": BURN_SPEEDS,
+    "burn.encoder": ("auto", "gpu", "cpu"),
 }
 
 
@@ -37973,8 +44778,16 @@ SETTING_GROUPS = {
         ("The disc and the drive", (
             "drive", "media_type", "eject_after", "makemkv_key")),
         ("Where rips go", ("out_dir", "overwrite", "open_folder")),
+        # OUT OF "OTHER", audited 23 Nov: what a rip takes off a disc and what
+        # it does when the disc fights back were alphabetised in with the
+        # internals at the bottom of the tab.
+        ("What to take off a disc", (
+            "feature_only", "fallback_order", "manual_window_minutes",
+            "background_tail")),
         ("Naming and presets", ("smart_disc_names", "profile")),
-        ("Checking the result", ("checksum", "verify", "sidecar")),
+        ("Checking the result", (
+            "checksum", "verify", "sidecar", "verify_picture",
+            "verify_streams", "verify_passes", "verify_tolerance_s")),
         ("Auto-rip", (
             "auto_rip", "auto_titles", "auto_naming", "auto_audio",
             "auto_video", "auto_data", "auto_mixed", "auto_fallback_backup",
@@ -38003,23 +44816,32 @@ SETTING_GROUPS = {
         ("Where rips go", ("out_dir", "dvd_out_dir", "bluray_out_dir")),
         ("What to rip", (
             "mode", "titles", "min_length", "max_length", "max_titles",
-            "audio_langs", "sub_langs")),
-        ("Which audio tracks", ("audio_tracks", "stereo_downmix")),
+            "audio_langs", "sub_langs", "makemkv_tracks")),
+        ("Which audio tracks", (
+            "audio_tracks", "stereo_downmix", "drop_core_audio",
+            "extra_surround", "extra_surround_kbps")),
         ("Names", (
             "naming", "movie_template", "movie_template_noyear", "tv_template",
             "season", "episode_start")),
         ("Re-encoding", (
             "compress", "encoder_backend", "vcodec", "quality", "preset",
             "tune", "hw", "deinterlace", "max_height", "acodec", "abitrate",
-            "keep_original")),
+            "keep_original", "batch_overlap")),
         ("...and what a Blu-ray gets instead", ("hd_quality", "hd_preset")),
+        # The quality search and the calibration were in "Other" too - the
+        # two things that decide how big every encode comes out.
+        ("Choosing the quality", (
+            "crf_search", "crf_target", "crf_metric", "crf_samples",
+            "crf_sample_seconds", "calibrate", "calibrated_crf",
+            "calibrate_crfs", "calibrate_seconds", "aq", "aq_strength",
+            "film_grain", "bit_depth", "nvenc_10bit", "hw_decode")),
         ("Fitting the picture to a screen", ("trim_bars", "screen", "fit")),
         # These were reachable only by editing the TOML, which is the same
         # fault as a free-text box for a value nobody can guess: the levers
         # that decide whether a damaged disc costs you the drive were not on
         # any page.
         ("When a disc is damaged", (
-            "on_read_errors", "read_speed_x", "fight_budget",
+            "salvage_effort", "on_read_errors", "read_speed_x", "fight_budget",
             "repair_effort", "grind_effort", "read_block_sectors",
             "backtrack_min_seconds",
             "slow_on_stall",
@@ -38027,6 +44849,11 @@ SETTING_GROUPS = {
             "repair_salvaged")),
         ("Escape hatches", (
             "makemkv_args", "makemkv_debug", "ffmpeg_args", "handbrake_args")),
+    ],
+    "burn": [
+        ("Where the work goes", ("out_dir", "keep_image")),
+        ("What kind of disc", ("format", "disc")),
+        ("Making it", ("encoder", "speed", "verify")),
     ],
     "alerts": [
         ("Master switch", ("enabled",)),
@@ -38036,17 +44863,19 @@ SETTING_GROUPS = {
             "on_all_done", "on_progress", "progress_every_percent",
             "progress_stages", "progress_on_encode", "on_stall",
             "on_drive_lost", "on_drive_back",
-            "on_failure")),
+            "on_failure", "on_needs_answer")),
+        ("Email", ("email_to", "email_on_done", "email_on_problem",
+                   "email_from", "email_smtp")),
         ("Which sound", (
             "sound_disc_detected", "sound_scan_done", "sound_decrypt_done",
             "sound_stage_done", "sound_rip_finished",
             "sound_all_done", "sound_progress", "sound_stall",
             "sound_drive_lost", "sound_drive_back",
-            "sound_failure")),
+            "sound_failure", "sound_needs_answer")),
         ("How loud, and in whose voice", ("volume", "voice", "voice_rate")),
         ("What counts as stalled", (
             "stall_seconds", "encode_stall_seconds", "startup_grace_seconds",
-            "stall_debug")),
+            "title_grind_minutes", "stall_debug")),
     ],
 }
 
@@ -38088,15 +44917,7 @@ def grouped_settings(section, have=None):
 # worth having, but the same shape cost a whole day in BG_STATE. The suite
 # checks every dict literal in this file for repeated keys now.
 SETTING_HELP = {
-    "general.drive": "auto, or a drive letter like D",
     "general.media_type": "auto | audio | dvd | bluray | data (force detection)",
-    "general.overwrite": "what to do when the output name is taken: skip | "
-                         "overwrite | rename. 'skip' means 'I already have this "
-                         "disc', so it checks the provenance sidecar first - a "
-                         "different disc that happens to share a volume label "
-                         "(every disc in a boxed trilogy usually does) is "
-                         "renamed rather than dropped.",
-    "general.checksum": "sha256 | sha1 | md5 | none",
     "video.calibrated_crf": "the CRF you chose when you last calibrated",
     "general.verify": "full-decode every output with ffmpeg afterwards",
     "general.sidecar": "write a .ripinfo.json provenance file",
@@ -38111,10 +44932,8 @@ SETTING_HELP = {
                                 "and the disc's identity still goes by it, so "
                                 "two unnamed discs are not mistaken for each "
                                 "other.",
-    "general.eject_after": "open the tray when a rip finishes",
-    "general.open_folder": "open Explorer at the result",
-    "general.theme": "GUI appearance: dark | light. Also on the window's View "
-                     "menu; changing it either way is remembered.",
+    "general.theme": "GUI appearance: dark | light. Remembered, and it "
+                     "takes effect the next time the window opens.",
     "general.out_dir": "one folder for everything, when you would rather not "
                        "set a place per kind of disc. It replaces the built-in "
                        "defaults but never a folder you have chosen yourself, "
@@ -38125,8 +44944,9 @@ SETTING_HELP = {
     "general.mini_monitor": "keep a small always-on-top strip showing the "
                             "progress bar, so it stays readable while you work "
                             "in other windows. It reads 'No rip in progress' "
-                            "when nothing is running. Also on the View menu; "
-                            "drag it anywhere, right-click it to hide it.",
+                            "when nothing is running. Also 'Floating strip' "
+                            "on the Rip tab; drag it anywhere, right-click it "
+                            "to hide it.",
     "general.mini_monitor_dock": "float = a strip lying anywhere on the desktop. "
                                  "taskbar = sized to the taskbar's own height and "
                                  "parked inside it beside the clock, so it reads "
@@ -38182,17 +45002,14 @@ SETTING_HELP = {
                                 "fails. Visible with the window minimised.",
     "general.collapse_on_rip": "put the window in the notification area as soon "
                                "as a rip starts, leaving the pinned strip and "
-                               "the tray icon's tooltip to report it. View -> "
-                               "Collapse to the notification area (Ctrl+M) does "
-                               "the same by hand; clicking the icon brings the "
+                               "the tray icon's tooltip to report it. 'Collapse "
+                               "to the tray' on the Rip tab (Ctrl+M) does the "
+                               "same by hand; clicking the icon brings the "
                                "window back.",
-    "general.notify": "Windows toast when done",
     "general.notify_style": "auto | toast | messagebox | both | none "
                             "(auto falls back to a message box if the toast "
                             "does not appear)",
     "general.hook": "command run after each rip (DISCRIPPER_OUT/_TYPE env vars)",
-    "general.shutdown_after": "shut the PC down after ripping",
-    "general.profile": "profile applied at startup",
     "general.auto_rip": "true = start unattended auto-rip as soon as you launch",
     "general.auto_titles": "what auto-rip takes: largest | main | all",
     "general.auto_naming": "auto-rip naming: plain (disc label, no year) | movie | tv",
@@ -38200,18 +45017,10 @@ SETTING_HELP = {
     "general.auto_video": "auto-rip: rip DVDs / Blu-rays it finds",
     "general.auto_data": "auto-rip: rip data discs it finds",
     "general.auto_mixed": "mixed-mode CD: audio | data | both | skip",
-    "general.backup_on_read_errors": "fall back to a whole-disc backup even "
-                                     "when the failure was drive read errors",
-    "general.auto_disc_minutes": "give up on one disc after this many "
-                                 "minutes (0 = no limit)",
-    "general.manual_window_minutes": "minutes to wait for a hands-on fix "
-                                     "before the automatic retries (0 = none)",
     "general.riplog": "write one machine-readable line per event (stalls, rate "
                       "collapses, retries, recoveries) beside the rip. This is "
                       "what the salvage numbers are read back out of "
                       "afterwards.",
-    "general.timeline": "record a CSV of each rip's position, rate and errors "
-                        "beside the log",
     "video.calibrate_seconds": "how many seconds of film each trial encode uses "
                                "while calibrating CRF.",
     "video.calibrate_crfs": "which CRF values to try while calibrating, comma or "
@@ -38253,6 +45062,7 @@ SETTING_HELP = {
                                 "fails, so this size never governs a damaged "
                                 "region. 0 switches the idea off and reads "
                                 "video.read_block_sectors throughout.",
+    # DRIVE-TUNED(BU40N) cost_figures_shown: 262 s at 32 sectors and up, 3.6 s under (n=34 and n=271) -> refusal cost by request size. See DRIVE-TUNING.md.
     "video.read_block_sectors": "How much the imager asks for in one read, "
                                 "in SECTORS of 2 KB. Measured rather than "
                                 "chosen: the drive spends its entire "
@@ -38271,6 +45081,7 @@ SETTING_HELP = {
                                 "megabytes, which could not express 32 KB at "
                                 "all - a config carrying its old default of 2 "
                                 "silently reverted the measurement.",
+# DRIVE-TUNED(BU40N) cost_figures_shown: ~260 s a refused block, a 10-minute budget stepping at 13.1 -> full-budget refusal duration. See DRIVE-TUNING.md.
 "video.grind_effort": "How long the first pass may keep asking one bad "
                           "band before it steps past and comes back for it "
                           "later. A read this drive cannot do costs about "
@@ -38303,6 +45114,7 @@ SETTING_HELP = {
                          "setting in that player rather than by encoding "
                          "worse. Turn it off if something in your chain "
                          "genuinely cannot cope.",
+    # DRIVE-TUNED(BU40N) cost_figures_shown: eleven seconds a dead sector (1-sector median 11.8 s, before 3 Sep) -> single-sector refusal cost. See DRIVE-TUNING.md.
     "video.repair_effort": "How hard to chase the unreadable holes a first "
                            "pass leaves behind. Walking one costs about "
                            "eleven seconds a sector on this drive, so the "
@@ -38340,6 +45152,7 @@ SETTING_HELP = {
                               "recovered came back inside 127 seconds. "
                               "Nothing is condemned by the clock - the holes "
                               "are unchanged and a re-run can walk them.",
+    # DRIVE-TUNED(BU40N) cost_figures_shown: eleven seconds a dead sector (1-sector median 11.8 s, before 3 Sep) -> single-sector refusal cost. See DRIVE-TUNING.md.
     "video.backtrack_min_seconds": "How long a hole has to be, in seconds of film, "
                               "before the imager re-reads it one sector at a "
                               "time. Measured on a real disc: eleven seconds "
@@ -38489,13 +45302,13 @@ SETTING_HELP = {
                                   "the same length as a video frame, and the "
                                   "last one lands where it lands.",
     "general.fallback_order": "what happens after every title on a disc has "
-    "failed, in the order it happens. The default is ffmpeg (mux it with a "
-    "different muxer - minutes, and it re-reads nothing), then salvage (image "
-    "the disc and rebuild the film from it), then backup (whole-disc "
-    "decrypted copy, which is good at BD+ and playlist trouble and no help at "
-    "all with read errors). \"wait\" - a pause for a hands-on fix - is "
-    "available and off, because an unattended run is the common case. Reorder "
-    "them or take any out; an empty list means stop at the first failure",
+    "failed, in the order it happens. The default is salvage (image the disc "
+    "and rebuild the film from it), then backup (whole-disc decrypted copy, "
+    "which is good at BD+ and playlist trouble and no help at all with read "
+    "errors). \"wait\" - a pause for a hands-on fix - is available and off, "
+    "because an unattended run is the common case. Reorder them or take any "
+    "out; an empty list means stop at the first failure. The rip and "
+    "auto-rip windows have a list for this under Advanced",
     "general.feature_only": "read only the sectors the film occupies. Which "
     "those are is read out of the disc's own filesystem and playlists, so it "
     "costs nothing to work out. On a Blu-ray it is about 30% less disc - the "
@@ -38546,37 +45359,14 @@ SETTING_HELP = {
                            "stack ripped overnight can be checked in the "
                            "morning without reading the log.",
     "general.makemkv_key": "your MakeMKV key (travels with a portable copy)",
-    "audio.out_dir": "where CD rips go",
     "audio.formats": "csv: flac, wav, alac, wavpack, opus, mp3, aac, vorbis",
-    "audio.flac_level": "0-8, 8 = smallest (still lossless)",
-    "audio.bitrate": "kbps for lossy formats",
-    "audio.speed": "drive speed cap, 0 = max",
-    "audio.retries": "re-reads on damaged sectors",
-    "audio.paranoia": "3 = most careful .. 0 = fastest",
     "audio.overread": "read lead-in/out (some drives freeze)",
     "audio.dir_scheme": "cyanrip folder template, blank = its default",
     "audio.track_scheme": "cyanrip track template, blank = its default",
     "audio.offset": "drive read offset in samples, or auto",
-    "audio.pregap": "default | track | merge | drop",
-    "audio.tracks": "all, or a list like 1,3,5-7",
-    "audio.cover_art": "download and embed album art",
     "audio.musicbrainz": "online metadata; false = fully offline",
     "audio.extra_args": "extra cyanrip flags, appended verbatim",
     "audio.custom_command": "full override: {device} {outdir} {formats}",
-    "video.out_dir": "where DVD/Blu-ray rips go",
-    "video.dvd_out_dir": "where DVDs go; blank = video.out_dir",
-    "video.bluray_out_dir": "where Blu-rays go; blank = video.out_dir",
-    "video.mode": "remux | backup | iso",
-    "video.titles": "main | all | list like 1,3",
-    "video.min_length": "seconds; hides trailer stubs",
-    "video.audio_langs": "all, or csv like eng,jpn",
-    "video.sub_langs": "all | none | csv",
-    "video.audio_tracks": "all | best",
-    "video.stereo_downmix": "add a stereo track made from the widest one",
-    "video.makemkv_tracks": "all | makemkv | a MakeMKV selection string",
-    "video.drop_core_audio": "drop a DTS core whose DTS-HD MA parent is kept",
-    "video.bdj_no_java": "warn | skip",
-    "video.on_read_errors": "salvage | grind | stop",
     "video.fight_budget": "How many reads the drive may REFUSE before the "
                           "imager stops asking and records the rest as "
                           "untried rather than bad. 0 means no limit, which "
@@ -38590,37 +45380,8 @@ SETTING_HELP = {
                           "costs the medium is being asked twice, not being "
                           "asked quickly - so this, not a speed cap, is the "
                           "lever that keeps an unattended run alive.",
-    "video.read_speed_x": "hold the drive at this multiple of 1x (0 = full "
-                          "speed). THE ONLY SPEED PROTECTION THAT WORKS: "
-                          "measured, the drive accepts a speed change when it "
-                          "is healthy and refuses one once it is in error "
-                          "recovery, so video.slow_on_stall cannot help - by "
-                          "the time it fires the drive will not take the "
-                          "command. 2 is the measured safe value for the "
-                          "BU40N, at roughly half the read rate",
-    "video.subs_second_pass": "auto | on | off",
-    "video.repair_salvaged": "rebuild a salvaged file so it plays past the "
-                             "damage",
-    "video.naming": "movie | tv | plain",
-    "video.movie_template": "path template, {name} {year}",
-    "video.movie_template_noyear": "used when no year is given",
-    "video.tv_template": "{show} {season} {episode}",
     "video.season": "default season number for tv naming",
-    "video.episode_start": "first episode number on a disc",
-    "video.compress": "add a lossy re-encode stage",
-    "video.encoder_backend": "ffmpeg | handbrake",
-    "video.vcodec": "x264 | x265 | av1",
     "video.quality": "CRF/CQ, lower = better (18 near-transparent)",
-    "video.preset": "slow | medium | fast ...",
-    "video.hw": "none | auto | nvenc | qsv | amf",
-    "video.hw_decode": "auto | off | cuda | d3d11va | dxva2 | qsv",
-    "video.deinterlace": "auto | on | off",
-    "video.telecine": "auto | on | off",
-    "video.bit_depth": "auto | 8 | 10",
-    "video.crf_search": "search for the smallest size that still looks the same",
-    "video.crf_metric": "auto | vmaf | xpsnr | ssimulacra2",
-    "video.crf_target": "0 = the metric's own default",
-    "video.crf_samples": "how many passages to sample",
     "video.aq": "adaptive quantisation: off | same_size. AQ moves bits into "
                 "flat and dark areas to stop banding and takes them out of "
                 "detailed ones. 'same_size' turns it on and then RAISES the "
@@ -38632,47 +45393,38 @@ SETTING_HELP = {
                 "run with it on buys back an invisible loss with real bitrate.",
     "video.aq_strength": "1-15, default 8. Above about 8 it starts blurring "
                          "edges.",
-    "video.crf_sample_seconds": "how long each sample is",
-    "video.film_grain": "auto | 0-50",
     "video.max_height": "0 = keep resolution, else e.g. 1080",
-    "video.tune": "none | grain | animation - what the encoder optimises for",
-    "video.hd_quality": "CRF for HD sources (Blu-ray); 0 = use quality",
-    "video.hd_preset": "encoder preset for HD sources; blank = use preset",
-    "video.trim_bars": "auto | on | off - cut black borders out of the picture",
-    "video.screen": "source | 16:9 | 4:3 | 21:9 | 1920x1080 | ...",
-    "video.fit": "pad | crop | stretch - how to reach that shape",
-    "video.acodec": "copy | flac | opus | aac",
-    "video.abitrate": "kbps per stream when re-encoding",
     "video.keep_original": "keep the lossless remux beside an encode",
     "video.makemkv_debug": "write MakeMKV's own debug log (exact failing sector)",
-    "video.makemkv_args": "extra makemkvcon flags",
-    "video.ffmpeg_args": "extra ffmpeg flags",
-    "video.handbrake_args": "extra HandBrakeCLI flags",
-    "data.out_dir": "where ISOs / copied files go",
-    "data.mode": "iso | copy",
-    "data.salvage_video_discs": "send an unmountable film to salvage, not dd",
     "tools.makemkvcon": "explicit path, blank = auto-discover",
     "tools.ffmpeg": "explicit path, blank = auto-discover",
     "tools.ffprobe": "explicit path, blank = auto-discover",
     "tools.handbrake": "explicit path, blank = auto-discover",
     "tools.cyanrip": "explicit path, blank = auto-discover",
+    "tools.tsmuxer": "explicit path, blank = auto-discover",
     "alerts.enabled": "master switch for all sounds and notifications",
-    "alerts.on_disc_detected": "both | sound | notify | none",
-    "alerts.on_scan_done": "both | sound | notify | none",
-    "alerts.on_decrypt_done": "both | sound | notify | none",
-    "alerts.on_stage_done": "both | sound | notify | none",
-    "alerts.on_rip_finished": "both | sound | notify | none",
-    "alerts.on_stall": "both | sound | notify | none",
     "alerts.on_drive_lost": "the drive dropped off the bus and only a "
                             "physical replug brings it back: both | sound | "
                             "notify | none. Loud by default - it is the one "
                             "alert whose fix needs a person at the machine.",
     "alerts.on_drive_back": "the drive answered again after being lost: "
                             "both | sound | notify | none",
-    "alerts.on_failure": "both | sound | notify | none",
     "alerts.on_progress": "periodic 'still going' cue: both | sound | notify | none",
     "alerts.on_needs_answer": "what to do when the rip stops and waits for you: "
-                              "off | sound | notify | both.",
+                              "none | sound | notify | both.",
+    "alerts.email_to": "An address to email while an auto-rip runs, for "
+                       "when it finishes or needs you. Empty sends nothing. "
+                       "It sends from this address, with an app password "
+                       "saved in the auto-rip window.",
+    "alerts.email_on_done": "Email when a disc is done, and when the run is.",
+    "alerts.email_on_problem": "Email when it needs somebody's hands: the "
+                               "drive wedged and needs a replug, a question "
+                               "is waiting, or a rip failed.",
+    "alerts.email_from": "Send from a different account than the address it "
+                         "goes to. Empty sends from the address itself.",
+    "alerts.email_smtp": "The mail server, as host or host:port. Empty works "
+                         "it out from the sending address (Gmail is "
+                         "smtp.gmail.com:465).",
     "alerts.on_all_done": "The end of a whole run, as against the end of one "
                           "item in it: the last film of a batch, the last disc "
                           "of an auto-rip. Forty chimes and one fanfare, and "
@@ -38684,8 +45436,6 @@ SETTING_HELP = {
                                  "minute and a half is noise about something "
                                  "that cannot go wrong quietly. A rip is "
                                  "twenty minutes off a disc that can.",
-    "alerts.progress_stages": "only cue during engine stages whose name "
-                              "contains one of these (csv); empty = all",
     "alerts.progress_every_percent": "fire on_progress every N% (10 = at 10, 20, "
                                      "30 ... 100); 0 turns it off",
     "alerts.title_grind_minutes": "how long a title rip may keep grinding after "
@@ -38703,15 +45453,6 @@ SETTING_HELP = {
                                     "before it has reported any progress "
                                     "(MakeMKV reads disc structure for minutes)",
     "alerts.stall_debug": "log every progress tick and show full stall diagnostics",
-    "alerts.sound_disc_detected": "Windows sound name or .wav path",
-    "alerts.sound_scan_done": "Windows sound name or .wav path",
-    "alerts.sound_rip_finished": "Windows sound name or .wav path",
-    "alerts.sound_stall": "Windows sound name or .wav path",
-    "alerts.sound_failure": "Windows sound name or .wav path",
-    "alerts.sound_progress": "Windows sound name or .wav path",
-    "alerts.volume": "how loud alerts are, 0-100 (0 = silent)",
-    "alerts.voice": "which installed speech voice reads the spoken alerts",
-    "alerts.voice_rate": "how fast it reads: -10 (slow) to 10 (fast)",
 }
 
 # Longer explanations, merged over the table above. A bare list of valid values
@@ -38744,7 +45485,7 @@ SETTING_HELP.update({
     "video.hd_quality": "CRF for HD sources - a Blu-ray is eight times the "
                         "pixels of a DVD and does not want the same number. "
                         "0 = use video.quality for HD as well.",
-    "video.hd_preset": "Encoder preset for HD sources. Blank = use "
+    "video.hd_preset": "Encoder preset for HD sources, in place of "
                        "video.preset. 1080p at 'slow' is hours per film; "
                        "'medium' is about twice as fast for very little.",
     "audio.out_dir": "Where CD rips go. cyanrip creates an 'Artist - Album' "
@@ -38902,6 +45643,7 @@ SETTING_HELP.update({
                              "pass runs no encoders, so there is nothing to "
                              "starve; it costs one stream copy over the "
                              "finished file.",
+    # DRIVE-TUNED(BU40N) video.read_speed_x: "dropped the disc entirely four times" at 18.6 MB/s on one Blu-ray -> speed trials on marginal ground. See DRIVE-TUNING.md.
     "video.read_speed_x": "Hold the drive at this multiple of 1x for the whole "
                           "rip - 2 is about 9 MB/s on a Blu-ray, 0 means as "
                           "fast as it will go. Worth setting for a disc that "
@@ -38992,6 +45734,15 @@ SETTING_HELP.update({
                     "same picture.",
     "video.preset": "How hard the encoder works. Slower presets give a smaller "
                     "file at identical quality, and take longer.",
+    "video.batch_overlap": "When encoding several films, start the next "
+                           "one's preparation - picture check, border scan, "
+                           "quality search - while this one's video is being "
+                           "encoded, and finish this one - audio, mux, "
+                           "checks - while the next one's is. The video "
+                           "encoder is the part that takes the time and "
+                           "there is only one of it, so this keeps it busy "
+                           "instead of idle between films. Off encodes one "
+                           "film at a time from start to end.",
     "video.crf_search": "Instead of one quality number for every film, find "
                         "the highest CRF - the smallest file - that still "
                         "measures as good as the target on this film. A grainy "
@@ -39056,17 +45807,15 @@ SETTING_HELP.update({
     "video.deinterlace": "DVDs are often interlaced, which looks combed on a "
                          "modern screen. 'auto' detects it and only fixes it "
                          "when needed.",
-    "video.acodec": "Audio in the lossy encode. 'copy' keeps the disc's "
-                    "original lossless track (TrueHD/DTS-HD) untouched. 'flac' "
-                    "re-packs it losslessly and comes out SMALLER than the "
-                    "original: measured against a real DTS-HD MA, FLAC was "
-                    "53.9% of raw PCM where the DTS-HD MA was 90.0%, and both "
-                    "decoded to the same bytes - 0.93 GiB against 1.47 GiB on a "
-                    "101-minute film, for no change to the audio whatsoever. "
-                    "'opus' is the aggressive option at about a tenth of that, "
-                    "and is a real trade rather than a free one. Atmos and "
-                    "DTS:X survive 'copy' alone - any decode flattens them, "
-                    "FLAC included.",
+    "video.acodec": "Audio in the lossy encode. 'opus' (the default) keeps "
+                    "it in proportion to the picture - 384k for 5.1, 448k for "
+                    "7.1 - where a disc's lossless track can be bigger than "
+                    "the whole AV1 video. 'copy' keeps the disc's own track "
+                    "untouched, and only copy keeps Atmos and DTS:X: any "
+                    "decode flattens them. 'flac' re-packs a lossless track "
+                    "losslessly and smaller - measured on a real DTS-HD MA, "
+                    "0.93 GiB against 1.47 GiB on a 101-minute film, decoding "
+                    "to the same bytes.",
     "video.makemkv_args": "Extra flags passed straight to makemkvcon. An escape "
                           "hatch; normally empty.",
     "video.ffmpeg_args": "Extra flags passed straight to ffmpeg when encoding.",
@@ -39080,6 +45829,34 @@ SETTING_HELP.update({
                                 "then an image with a mapfile. Off, it is "
                                 "dumped bit-exact, which gives an image with "
                                 "no keys and nothing to resume from.",
+    "burn.out_dir": "Where a burn does its work and leaves the disc image. "
+                    "Needs room for the image - up to the size of the disc - "
+                    "plus anything that has to be converted first. The film "
+                    "itself is only ever read.",
+    "burn.format": "auto = Ultra HD Blu-ray for a 4K or HDR film, Blu-ray for "
+                   "anything else. bd = a 1080p disc every Blu-ray player "
+                   "plays, 4K ones included: a 4K picture is brought down to "
+                   "1080p and an HDR one tone-mapped to SDR. uhd = Ultra HD "
+                   "Blu-ray, which only a 4K Blu-ray player reads.",
+    "burn.disc": "Which blank the plan aims at when none is in the burner to "
+                 "be asked: 25 (one layer), 50 (two), 100 or 128 (BD-R XL, "
+                 "three or four layers). auto = the blank in the drive, or "
+                 "else the smallest disc that holds the film as it is. A "
+                 "film too big for the disc has its picture re-encoded to "
+                 "fit.",
+    "burn.speed": "How fast to write, in multiples of 1x Blu-ray. 0 lets the "
+                  "drive and the blank decide. A slower burn is the thing to "
+                  "try when discs come out unreadable.",
+    "burn.verify": "Read the whole disc back after burning and compare it "
+                   "with the image, byte for byte. Takes about as long as the "
+                   "burn.",
+    "burn.keep_image": "Keep the disc image after a burn that verified, to "
+                       "burn another copy without converting again. An image "
+                       "that did not burn, or did not verify, is always kept.",
+    "burn.encoder": "What encodes a picture that has to be re-encoded. auto = "
+                    "the NVIDIA GPU when there is one, which is many times "
+                    "faster; cpu = x264/x265, slower, two passes. Interlaced "
+                    "output always goes to the processor.",
     "alerts.on_disc_detected": "Fires once each time a disc is inserted.",
     "alerts.on_decrypt_done": "Fires when the engine has finished pulling the "
                               "data off the disc. On a DVD this is the long "
@@ -39465,7 +46242,8 @@ def wizard_settings_menu(settings):
 def wizard_tools_menu(settings):
     while True:
         header("Engines & portability")
-        for name in ("makemkvcon", "cyanrip", "ffmpeg", "ffprobe", "handbrake"):
+        for name in ("makemkvcon", "cyanrip", "ffmpeg", "ffprobe", "handbrake",
+                     "tsmuxer"):
             p = find_tool(name, settings)
             label = TOOL_EXE.get(name, name)
             if p:
@@ -39555,6 +46333,41 @@ def wizard_encode_menu(settings):
         # the wizard asked "Keep the original file?" in so many words a moment
         # ago, so the answer applies
         encode_file(s, f, may_delete_input=True)
+
+
+def wizard_burn_menu(settings):
+    header("Burn a Blu-ray from video file(s)")
+    say(col("  Makes a disc a Blu-ray player plays, converting only what a "
+            "player\n  cannot read. One disc per file; the files are only "
+            "read.\n", C.DIM))
+    got = ask("File, or several separated by ;", "")
+    files = [Path(f.strip().strip('"')) for f in str(got or "").split(";")
+             if f.strip()]
+    if not files:
+        return
+    missing = [f for f in files if not f.is_file()]
+    if missing:
+        err(f"Not a file: {missing[0]}")
+        return
+    fmt = ask_choice("What kind of disc", [
+        ("auto", "Ultra HD for a 4K or HDR film, Blu-ray otherwise"),
+        ("bd", "Blu-ray - 1080p, plays on every Blu-ray player"),
+        ("uhd", "Ultra HD Blu-ray - keeps 4K and HDR, 4K players only")],
+        str(sget(settings, "burn.format", "auto")))
+    disc = ask_choice("Which blank", [
+        ("auto", "Whatever is in the burner, or the smallest that fits")]
+        + [(k, label) for k, label, _s in BURN_DISCS],
+        str(sget(settings, "burn.disc", "auto")))
+    iso = not ask_yn("Burn it? (No writes the disc image only)", True)
+    base = {"files": [str(f) for f in files], "burn_format": fmt,
+            "burn_disc": disc, "drive": None, "out": None,
+            "burn_speed": None, "no_verify": False, "keep_image": False}
+    cmd_burn(settings, _Args(**base, iso=False, plan=True))
+    if ask_yn("Go ahead with that?", True):
+        # It has just shown this plan, warnings and all, and been told to
+        # go on; asking again would be asking twice.
+        cmd_burn(settings, _Args(**base, iso=iso, plan=False, yes=True,
+                                 accept_warnings=True))
 
 
 def wizard_custom_rip(settings, letter, disc):
@@ -39688,6 +46501,7 @@ def wizard(settings):
   11. Help / where things are
   12. Auto-rip (unattended: disc in -> rips itself -> eject -> repeat)
   13. Open the graphical window (every option, with a live progress bar)
+  14. Burn a Blu-ray from video file(s)
    0. Quit""")
         choice = ask("Choose", "1" if disc and disc["type"] != "none" else "5")
         try:
@@ -39745,6 +46559,8 @@ def wizard(settings):
                 auto_rip_loop(settings)
             elif choice == "13":
                 launch_gui(settings)
+            elif choice == "14":
+                wizard_burn_menu(settings)
             else:
                 warn("Invalid choice.")
         except KeyboardInterrupt:
@@ -39759,7 +46575,7 @@ def wizard_help(settings):
             "  Compression is only ever applied if you ask for it.\n", C.DIM))
     say(col("  Locations", C.BOLD))
     info(f"config: {CONFIG_PATH}" + ("  [portable]" if portable_mode() else ""))
-    info(f"logs:   {(SCRIPT_DIR if portable_mode() else APPDATA_DIR) / 'logs'}")
+    info(f"logs:   {log_dir()}")
     for kind in ("audio", "dvd", "bluray", "data"):
         info(f"{kind}: {out_dir_for(settings, kind)}")
     info(f"pinned engines: {TOOLS_DIR}")
@@ -39860,7 +46676,7 @@ def write_auto_report(rows):
     if not rows:
         return None
     import csv
-    d = (SCRIPT_DIR if portable_mode() else APPDATA_DIR) / "logs"
+    d = log_dir()
     path = d / f"auto-rip-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}.csv"
     try:
         d.mkdir(parents=True, exist_ok=True)
@@ -39877,7 +46693,7 @@ def write_auto_report(rows):
 def auto_rip_loop(settings):
     """Unattended: disc in -> identify it -> rip it the right way -> eject ->
     wait for the next one. No prompts."""
-    global ASSUME_YES, SHUTDOWN_DEFERRED
+    global ASSUME_YES, SHUTDOWN_DEFERRED, SPACE_SHORT
     header("Auto-rip - insert a disc and it rips itself")
     s = deepcopy(settings)
     titles = sget(settings, "general.auto_titles", "largest")
@@ -39959,7 +46775,14 @@ def auto_rip_loop(settings):
         warn(f"Toasts will not appear on screen: {why}.")
     letter = pick_drive(s, need_media=False)
     if letter is None:
-        return
+        # NO DRIVE IS SOMETHING TO WAIT FOR, like no disc. Seen 23 Nov: the
+        # drive had been unplugged to try another port, the window was
+        # restarted with --auto-rip meanwhile, and the run ended on its first
+        # line - so plugging the drive back in did nothing until somebody
+        # came back and pressed Auto-rip. The same budget as a missing disc.
+        letter = wait_for_a_drive(s, wait_mins)
+        if letter is None:
+            return
     prev_yes = ASSUME_YES
     was_deferred = SHUTDOWN_DEFERRED
     # THIS is what makes general.background_tail = "auto" mean anything: from
@@ -39992,6 +46815,26 @@ def auto_rip_loop(settings):
             # same rip over again. Only trust this for a labelled disc: a stack
             # of unlabelled blanks all share one signature and each is genuinely
             # a different disc.
+            # AND ON A RUN'S FIRST DISC, the newest rip on disk. REPORTED 23
+            # Nov: a relaunch with --auto-rip found the disc just finished
+            # still in the tray, had no last_sig to compare it with, and began
+            # ripping it a second time - under a different name, so the
+            # collision check never saw it. A sidecar records the disc it came
+            # from; one that matches this disc's label and exact size means
+            # this disc is done.
+            _done_here = (already_ripped(s, disc) if last_sig is None
+                          else None)
+            if _done_here and disc.get("label"):
+                warn(f"{name} is already ripped ({_done_here.parent.name}). "
+                     "Waiting for a different disc - Rip this disc on the Rip "
+                     "tab rips it again if that is what you want.")
+                last_sig = sig
+                if not wait_for_tray(
+                        letter, f"Take {name} out of {letter}: - it is "
+                                "already ripped",
+                        timeout=wait_mins * 60):
+                    break
+                continue
             if sig == last_sig and disc.get("label"):
                 warn(f"This looks like the disc just processed ({name}). "
                      "Waiting for a different one - eject it manually if the "
@@ -40025,14 +46868,36 @@ def auto_rip_loop(settings):
                                      timeout=wait_mins * 60):
                     break
                 continue
+            # MAKEMKV, NOT THE DISC. One that will not run fails every attempt
+            # the same way, and the ladder after them would image the whole
+            # disc only to need MakeMKV again at the end; every disc after
+            # this one would go the same way. Stopped before a sector is
+            # read, with the disc left in.
+            if (disc.get("type") in ("dvd", "bluray") and not DRY_RUN
+                    and not ensure_makemkv_key(s, disc.get("type"))):
+                failed += 1
+                problems.append(f"#{n} {name} ({disc.get('type')}) - "
+                                f"MakeMKV would not run")
+                report.append(_auto_row(n, name, disc, None, 0, "failed"))
+                err(f"Disc #{n}: {name} was not read, and the auto-rip stops "
+                    f"here; it is still in {letter}:.")
+                alert(s, "failure", "MakeMKV will not run - auto-rip stopped",
+                      f"{APP} - auto-rip stopped")
+                break
             result = None
             started = time.time()
             for attempt in range(retries + 1):
                 if attempt:
                     warn(f"Disc #{n}: attempt {attempt + 1} of {retries + 1}...")
                     job_set(detail=f"retry {attempt + 1}/{retries + 1}")
+                SPACE_SHORT = ()
                 result = do_rip(s, letter)
                 if result:
+                    break
+                # ROOM, NOT THE DISC: another attempt meets the same full or
+                # missing drive, and first aid or the ladder below would write
+                # more to it. Handled after the loop.
+                if SPACE_SHORT:
                     break
                 if attempt < retries and not disc_present(letter):
                     break  # tray opened after the failure; nothing left to retry
@@ -40060,6 +46925,21 @@ def auto_rip_loop(settings):
                                      out_dir=out_dir_for(s, disc.get("type")))
                     except Exception as e:
                         warn(f"Salvage failed, carrying on to the retry: {e}")
+            # NO ROOM, OR NO DRIVE: wait for whichever it is, saying so the way
+            # a needs_answer says anything (sound, popup, email), and then the
+            # same disc again from the top - not counted, not retried, never
+            # salvaged. MEASURED 22 Nov: refused for room, a disc went through
+            # both attempts and into the ladder, which would have written its
+            # 44 GB image onto the system drive the rip had no room on.
+            if not result and SPACE_SHORT:
+                if wait_for_room(s, name, SPACE_SHORT, wait_mins, letter):
+                    continue
+                failed += 1
+                problems.append(f"#{n} {name} ({disc.get('type')}) - no room "
+                                f"to rip it")
+                report.append(_auto_row(n, name, disc, None,
+                                        time.time() - started, "failed"))
+                break
             # The ladder, once the ordinary attempts are spent. Without this
             # a failed disc in an unattended stack is simply abandoned and
             # everything read is thrown away - which is the failure this whole
@@ -40133,20 +47013,31 @@ def auto_rip_loop(settings):
     # not films yet. A stack that deferred four encodes has four unfinished
     # jobs at this point, and the run is not over until they are done - the
     # last disc's encode is exactly as much a part of the rip as the first's.
-    if BG.pending():
+    #
+    # ITS OWN JOBS, NOT EVERY JOB. Found in review 23 Nov: this waited for
+    # BG.pending(), which counts an encode somebody queued from the window
+    # beside the run - so the run did not end (no all_done, no email, the
+    # window held busy) until that unrelated batch did, and an encode GATED
+    # on this run ending waited for the run that was waiting for it, until
+    # somebody pressed Stop. The discs' tails are queued from this thread.
+    _mine = thread_base()
+    _stopped_waiting = False
+    if BG.pending_for(_mine):
         say("")
-        info(f"The discs are all read. Waiting for {BG.pending()} background "
-             f"job(s) to finish - nothing else needs the drive, so the tray is "
-             f"free.")
-        _said = [None]
-
-        def _waiting(n, what):
-            if _said[0] != (n, what):
-                _said[0] = (n, what)
-                info(f"  {n} left: {what or 'starting'}")
-
-        BG.drain(on_wait=_waiting)
-        ok("Background work finished.")
+        info(f"The discs are all read. Waiting for {BG.pending_for(_mine)} "
+             f"background job(s) to finish - nothing else needs the drive, "
+             f"so the tray is free.")
+        if BG.drain(on_wait=_bg_wait_reporter(), owner=_mine):
+            ok("Background work finished.")
+        else:
+            # STOP ENDED THE WAIT, NOT THE WORK. Found in review 23 Nov: this
+            # said "Background work finished." regardless, and the all_done
+            # alert and email below went out for a run whose films were
+            # still encoding.
+            _stopped_waiting = True
+            warn(f"Stopped waiting: {BG.pending_for(_mine)} background "
+                 f"job(s) for these discs are still going and finish on "
+                 f"their own.")
     say("")
     (ok if not failed else warn)(
         f"Auto-rip stopped: {done} succeeded, {failed} failed"
@@ -40156,18 +47047,19 @@ def auto_rip_loop(settings):
         for p in problems:
             say(col("    " + p, C.YELLOW))
         info("Full engine output for each is in this session's log: "
-             f"{(SCRIPT_DIR if portable_mode() else APPDATA_DIR) / 'logs'}")
+             f"{log_dir()}")
     if report and sget(settings, "general.auto_report", True):
         path = write_auto_report(report)
         if path:
             info(f"Run report: {path}")
-    if done + failed > 1:
+    if done + failed > 1 and not _stopped_waiting:
         alert(settings, "all_done",
               f"Auto-rip finished: {done} succeeded, {failed} failed"
               + (f", {skipped} skipped" if skipped else ""),
               f"{APP} - all done",
               facts={"count": done, "failed": failed})
-    maybe_shutdown(settings)        # now, rather than after the first disc
+    if not _stopped_waiting:
+        maybe_shutdown(settings)    # now, rather than after the first disc
 
 
 def cmd_info(settings, letter=None):
@@ -40443,6 +47335,12 @@ def build_parser():
     add_common_flags(gu)
     gu.add_argument("--no-relaunch", action="store_true",
                     help=argparse.SUPPRESS)   # set on the windowless re-exec
+    gu.add_argument("--encode", nargs="+", metavar="FILE-OR-FOLDER",
+                    help="queue an auto-encode of these as soon as the window "
+                         "is up - what the Auto-encode window's Start does")
+    gu.add_argument("--auto-rip", action="store_true", dest="auto_rip",
+                    help="start an auto-rip as soon as the window is up - "
+                         "what the Auto-rip window's Start does")
 
     r = sub.add_parser("rip", help="rip the disc in the drive")
     add_common_flags(r)
@@ -40622,8 +47520,11 @@ def build_parser():
                     action="store_true",
                     help="read again the units a previous scan found would "
                          "not decrypt, recorded in the .undec.json beside "
-                         "the image. They are the ones the drive fabricated "
-                         "and the map calls read - see undecryptable_runs")
+                         "the image, and the ones whose bytes failed the "
+                         "disc's content hash table, in the .cht.json. They "
+                         "are the ones the drive fabricated and the map "
+                         "calls read - see undecryptable_runs and "
+                         "content_hash_check")
     sv.add_argument("--reread-film", action="store_true",
                     help="read the film again even where the map says it "
                          "was already read. For an image whose film will "
@@ -40656,6 +47557,39 @@ def build_parser():
                          "point is not waiting for MakeMKV. Without it the "
                          "tracks come out unlabelled, which mkvpropedit can "
                          "fix in a second afterwards")
+
+    bu = sub.add_parser("burn", help="make a Blu-ray of a video file and "
+                                     "burn it, converting only what a "
+                                     "player cannot read")
+    add_common_flags(bu)
+    bu.add_argument("files", nargs="+",
+                    help="the film(s). Each is its own disc, burned in this "
+                         "order; 'join' first to put several on one")
+    bu.add_argument("--format", dest="burn_format",
+                    choices=list(setting_choices("burn.format")),
+                    help="bd = a 1080p disc every Blu-ray player plays; "
+                         "uhd = Ultra HD Blu-ray, 4K players only; auto = "
+                         "uhd for a 4K or HDR film (default: burn.format)")
+    bu.add_argument("--disc", dest="burn_disc",
+                    choices=list(setting_choices("burn.disc")),
+                    help="the blank to aim at, in GB, when none is in the "
+                         "burner to be asked (default: burn.disc)")
+    bu.add_argument("--drive", help="the burner's drive letter "
+                                    "(default: the first that writes "
+                                    "Blu-ray)")
+    bu.add_argument("--iso", action="store_true",
+                    help="write the disc image and stop; nothing is burned")
+    bu.add_argument("--plan", action="store_true",
+                    help="say what would be done to every track, and stop")
+    bu.add_argument("--out", help="folder for the work and the image "
+                                  "(default: burn.out_dir)")
+    bu.add_argument("--speed", dest="burn_speed", type=int,
+                    choices=list(setting_choices("burn.speed")),
+                    help="write speed in x; 0 lets the drive decide")
+    bu.add_argument("--no-verify", action="store_true",
+                    help="do not read the disc back against the image")
+    bu.add_argument("--keep-image", action="store_true",
+                    help="keep the .iso after a burn that verified")
 
     jn = sub.add_parser("join", help="lay two or more files end to end into "
                                      "one, without re-encoding")
@@ -40833,6 +47767,7 @@ def build_parser():
                          "phase 3, which re-asks what backtrack already walked - "
                          "measured across every run recorded, it has returned "
                          "0.0 MB in 908 seconds of trying")
+    # DRIVE-TUNED(BU40N) read_block_sectors: refusals cost 3.64 s under 32 sectors, ~262 s at 32 and up -> refusal cost by request size, ReadFile and SPTI. See DRIVE-TUNING.md.
     im.add_argument("--block", type=int, default=16,
                     help="sectors per read in the sweep (default 16 = 32 KB, "
                          "half a Blu-ray ECC cluster). Bigger reads are no "
@@ -40861,8 +47796,11 @@ def build_parser():
                     action="store_true",
                     help="read again the units a previous scan found would "
                          "not decrypt, recorded in the .undec.json beside "
-                         "the image. They are the ones the drive fabricated "
-                         "and the map calls read - see undecryptable_runs")
+                         "the image, and the ones whose bytes failed the "
+                         "disc's content hash table, in the .cht.json. They "
+                         "are the ones the drive fabricated and the map "
+                         "calls read - see undecryptable_runs and "
+                         "content_hash_check")
     im.add_argument("--reread-film", action="store_true",
                     help="read the film again even where the map says it "
                          "was already read. For an image whose film will "
@@ -40916,6 +47854,7 @@ def build_parser():
                          "telling the truth. It is cheap and it is the only "
                          "thing that catches a drive replaying its own read "
                          "buffer, which is recorded as a clean read")
+    # DRIVE-TUNED(BU40N) slow_x: SET SPEED refused in error recovery, a 2x cap ignored when accepted (Justice League 18.75 MB/s) -> is a mid-trouble cap obeyed. See DRIVE-TUNING.md.
     im.add_argument("--slow-x", type=float, default=0.0,
                     help="cap the drive at this multiple of 1x while it is "
                          "failing, and restore full speed when it reads "
@@ -41057,6 +47996,10 @@ def _gui_relaunch(ns=None):
     prof = getattr(ns, "profile", None)
     if prof:
         cmd += ["--profile", prof]
+    if getattr(ns, "auto_rip", False):
+        cmd += ["--auto-rip"]
+    if getattr(ns, "encode", None):
+        cmd += ["--encode"] + [str(Path(p).resolve()) for p in ns.encode]
     DETACHED_PROCESS = 0x00000008
     CREATE_NO_WINDOW = 0x08000000
     try:
@@ -41096,7 +48039,10 @@ def launch_gui(settings, ns=None):
         log("windowless relaunch unavailable; hiding the console instead")
     hidden = hide_console()
     try:
-        return discripper_gui.run(sys.modules[__name__], settings)
+        encode = getattr(ns, "encode", None)
+        return discripper_gui.run(sys.modules[__name__], settings,
+                                  encode=list(encode) if encode else None,
+                                  auto=bool(getattr(ns, "auto_rip", False)))
     finally:
         if hidden:
             show_console()
@@ -41211,6 +48157,8 @@ def main(argv=None):
             return cmd_salvage(settings, ns)
         if cmd == "remux":
             return cmd_remux(settings, ns)
+        if cmd == "burn":
+            return cmd_burn(settings, ns)
         if cmd == "join":
             return cmd_join(settings, ns)
         if cmd == "split":

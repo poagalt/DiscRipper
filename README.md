@@ -12,7 +12,9 @@ full quality, and keeps reading discs that other tools give up on.
 | Data disc | Raw ISO | Bit-exact image, hashed while reading |
 
 An optional compression stage (AV1/x265/x264, CPU or GPU) exists for when you
-want a viewing copy instead of an archive.
+want a viewing copy instead of an archive. It also goes the other way: **a film
+on your hard drive can be burned back onto a Blu-ray** a living-room player will
+play (see [Burning a Blu-ray](#burning-a-blu-ray)).
 
 > **Status: pre-1.0.** The rip and salvage paths are in daily use against a real
 > library. Settings keys and CLI flags may still change before 1.0. There is no
@@ -32,8 +34,9 @@ want a viewing copy instead of an archive.
 
    [MakeMKV](https://www.makemkv.com) (DVD/BD decryption + remux),
    [cyanrip](https://github.com/cyanreg/cyanrip) (audio CDs, AccurateRip +
-   MusicBrainz), [ffmpeg](https://ffmpeg.org) (compression/remux/verify), and
-   optionally HandBrakeCLI.
+   MusicBrainz), [ffmpeg](https://ffmpeg.org) (compression/remux/verify),
+   [tsMuxeR](https://github.com/justdan96/tsMuxer) (Blu-ray authoring, for
+   burning), and optionally HandBrakeCLI.
 
 3. **Insert a disc and pick a front end.** A window:
 
@@ -150,6 +153,85 @@ with no error, and a naive imager records that as recovered. Measured on one
 band: 86.7 % of the sectors were duplicates of each other, every one marked as a
 clean read. DiscRipper counts the duplicate rate and calls it what it is.
 
+**The salvage's timings were tuned on one drive.** Its read size, clocks and
+drive-loss handling were measured on a single LG BU40N in a USB enclosure.
+Other drives may be slower through damage, or behave differently when they
+fail.
+
+---
+
+## Burning a Blu-ray
+
+`rip.cmd burn FILM.mkv`, or **Burn a Blu-ray** on the Rip tab, makes a disc that
+a Blu-ray player plays from a film on your hard drive, and burns it. Only what a
+player cannot read is converted. Everything else is copied bit for bit, and
+**the file itself is only ever read**: the work and the disc image go in
+`burn.out_dir`.
+
+| In the file | On the disc |
+|---|---|
+| H.264 (level 4.1 or below), VC-1 or MPEG-2, at a size and rate Blu-ray allows | copied |
+| anything else: HEVC, AV1, other sizes and rates | H.264, fitted to 1920×1080 or 1280×720 |
+| LPCM, Dolby Digital, DTS, DTS-HD | copied |
+| Dolby TrueHD, FLAC, other lossless sound | LPCM, which loses nothing |
+| E-AC-3, AAC, Opus, other lossy sound | Dolby Digital at 640 kb/s (LPCM above six channels) |
+| PGS subtitles | copied |
+| text subtitles (SRT, ASS, WebVTT) | drawn as PGS |
+| DVD bitmap subtitles | left off, and the plan says so |
+
+A copied picture is checked against the player's own buffer, not just its
+headline bitrate, so a stream that would stutter is re-encoded too.
+
+**A 4K film has two honest discs.** Kept 4K it is an **Ultra HD Blu-ray**: HEVC
+Main 10 at 3840×2160, HDR10 or SDR, which only a 4K Blu-ray player reads. A 4K
+picture that is not already that (8-bit, or cropped to a letterbox shape) is
+re-encoded and padded back to a full frame. Brought down to 1080p, and
+tone-mapped to SDR when it is HDR, it is a **Blu-ray** every player reads, 4K
+ones included. `--format auto` (the default) keeps the 4K, `--format bd` makes
+the 1080p disc, and the plan says which one you are getting. Dolby Vision is
+reduced to the HDR10 picture underneath it; profile 5, which has none, is
+refused rather than burned with the wrong colours. Ultra HD Blu-ray has no
+recordable form in its own specification, so a burned one plays on a 4K player
+that accepts it rather than one that must. Try one on yours before burning a
+stack.
+
+**Any number of layers.** BD-R 25 (one layer), 50 (two), BD-R XL 100 (three)
+and 128 (four), and BD-RE. With a blank in the drive, its own capacity is what
+the plan aims at; otherwise `--disc`, or the smallest disc that holds the film
+as it is. A film too big for the disc has its picture re-encoded to fit, on the
+GPU when there is an NVIDIA one. A film that would not fit at a watchable
+bitrate is refused, with the size of disc it needs.
+
+**Warned before anything is converted.** Every film in a run is planned
+first, and anything that should give you pause is said then and asked about
+once, defaulting to no: a disc too small for the film as it is (with the disc
+that would hold it untouched), a picture re-encoded or tone-mapped, Atmos or
+Dolby Vision that cannot be kept, a track left off, an encode that runs on the
+processor (with roughly how long), a blank in the drive that is the wrong size
+or not blank, a BD-R XL that needs a drive that writes them, and who can play
+an Ultra HD disc. `--yes` goes ahead regardless; `--plan` shows the same list
+and stops.
+
+**Checked before and after.** Before a sector is written, the finished image is
+opened and checked against the film: the playlist's length, every stream that
+was planned, every stream reaching the end, every sound track in step with the
+picture as it was in the file, and pictures decoding at the start, the middle
+and the end. It also measures how fast the disc asks to be read, from the
+arrival time every packet carries, and says so when its busiest second is
+over the rate the format is made to be read at, naming the moment - a disc
+worth playing at that point before burning more like it. After the burn, the
+disc is read back and compared with the image byte for byte. A disc that does
+not match keeps its image, so it can be burned again.
+
+`--plan` says what would happen to every track and stops. `--iso` writes the
+disc image and burns nothing. Each file is its own disc, burned in order, and
+the run waits for the next blank between them. To put several on one disc,
+`rip.cmd join` them first.
+
+The burn uses Windows' own burner (IMAPI2, the engine Explorer burns with), so
+nothing extra is installed for it and it needs no administrator. tsMuxeR lays
+the disc out; `rip.cmd setup` installs the one version this was tested with.
+
 ---
 
 ## Settings
@@ -158,7 +240,7 @@ clean read. DiscRipper counts the duplicate rate and calls it what it is.
 and the wizard exposes the same ones. You never have to edit a config file.
 
 If you'd rather read them all in one place, [`config.example.toml`](config.example.toml)
-lists all 201 with the same descriptions. It is generated from the engine, so it
+lists all 210 with the same descriptions. It is generated from the engine, so it
 cannot drift. Copy it to `config.toml`, or just run the app — it writes one from
 the same defaults on first start.
 
@@ -219,8 +301,9 @@ DiscRipper is a tool for making personal archival copies of discs you own.
 **It contains no decryption code.** CSS, AACS and BD+ are handled entirely by
 [MakeMKV](https://www.makemkv.com), a separate third-party application you
 install yourself and which is governed by its own licence. DiscRipper
-orchestrates MakeMKV, ffmpeg and cyanrip; it does not circumvent anything on its
-own behalf.
+orchestrates MakeMKV, ffmpeg, cyanrip and tsMuxeR; it does not circumvent
+anything on its own behalf. A disc it burns carries no copy protection of any
+kind.
 
 Laws on copying media you own differ by country, and in some of them they differ
 from what seems reasonable. Check your own jurisdiction. You are responsible for

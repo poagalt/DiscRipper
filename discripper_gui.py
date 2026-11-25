@@ -18,6 +18,7 @@ import copy
 import os
 import queue
 import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -174,6 +175,9 @@ SECTION_TABS = [
                                "a second step."),
     ("data", "Data discs", "Data discs become a bit-exact image, or a plain copy "
                            "of their files."),
+    ("burn", "Burning", "Making a Blu-ray out of a film: what kind of disc, "
+                        "which blank, and how it is written. Burn a Blu-ray "
+                        "on the Rip tab starts one."),
     ("alerts", "Alerts", "Sounds and desktop popups, per event."),
     ("tools", "Engines", "Where the external ripping programs live."),
 ]
@@ -309,7 +313,6 @@ class TrayIcon:
         self._added = False
         self._hicon = None
         self._old_proc = None
-        self._doubled = False
         try:
             self._install()
         except Exception:
@@ -324,7 +327,6 @@ class TrayIcon:
         self.app.update_idletasks()
         self._hwnd = int(self.app.winfo_id())
         if self._hwnd in TrayIcon._hooked:
-            self._doubled = True
             return
 
         bits = self.app.dr.disc_icon_bits()
@@ -350,7 +352,6 @@ class TrayIcon:
                         ("uVersion", wintypes.UINT),
                         ("szInfoTitle", wintypes.WCHAR * 64),
                         ("dwInfoFlags", wintypes.DWORD)]
-        self._NID = NOTIFYICONDATA
         self._nid = NOTIFYICONDATA()
         self._nid.cbSize = ctypes.sizeof(NOTIFYICONDATA)
         self._nid.hWnd = self._hwnd
@@ -624,28 +625,59 @@ class Scrollable(ttk.Frame):
     """A vertically scrolling container; the settings tabs are taller than any
     sensible window."""
 
-    def __init__(self, parent, bg=None):
-        super().__init__(parent, style="Bg.TFrame")
+    def __init__(self, parent, bg=None, style="Bg.TFrame", bar_as_needed=False):
+        super().__init__(parent, style=style)
         self.canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0,
                                 background=bg or CLR["bg"])
-        bar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
-        self.inner = ttk.Frame(self.canvas, style="Bg.TFrame")
+        self.bar = bar = ttk.Scrollbar(self, orient="vertical",
+                                       command=self.canvas.yview)
+        self.inner = ttk.Frame(self.canvas, style=style)
         self._win = self.canvas.create_window((0, 0), window=self.inner,
                                               anchor="nw")
+        self._as_needed = bool(bar_as_needed)
         self.inner.bind("<Configure>", self._on_inner)
         self.canvas.bind("<Configure>", self._on_canvas)
         self.canvas.configure(yscrollcommand=bar.set)
         self.canvas.pack(side="left", fill="both", expand=True)
-        bar.pack(side="right", fill="y")
+        if not self._as_needed:
+            bar.pack(side="right", fill="y")
         self.canvas.bind("<Enter>", lambda e: self.canvas.bind_all(
             "<MouseWheel>", self._on_wheel))
         self.canvas.bind("<Leave>", lambda e: self.canvas.unbind_all("<MouseWheel>"))
 
     def _on_inner(self, _e):
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        self._place_bar(self.canvas.winfo_height())
 
     def _on_canvas(self, e):
         self.canvas.itemconfigure(self._win, width=e.width)
+        self._place_bar(e.height)
+
+    def _place_bar(self, height):
+        """With bar_as_needed: a bar only while the content is taller than the
+        room it has. Asked for 22 Nov, of the auto-rip window: "There should
+        only be a scrollbar necessary if the advanced section is expanded."
+        """
+        if not self._as_needed or height <= 1:
+            return
+        need = self.inner.winfo_reqheight() > height + 1
+        if need and not self.bar.winfo_ismapped():
+            self.bar.pack(side="right", fill="y", before=self.canvas)
+        elif not need and self.bar.winfo_ismapped():
+            self.bar.pack_forget()
+            self.canvas.yview_moveto(0)
+
+    def fit_content(self):
+        """Ask for exactly the room the content takes.
+
+        A canvas asks for a size of its own, not its content's, so a window
+        holding one opened at the canvas's idea of a size. This makes the
+        window open as tall as what it holds, and scroll only when the screen
+        is shorter than that - fit_to_screen caps it.
+        """
+        self.update_idletasks()
+        self.canvas.configure(width=self.inner.winfo_reqwidth(),
+                              height=self.inner.winfo_reqheight())
 
     def _on_wheel(self, e):
         self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
@@ -722,9 +754,17 @@ class SlimBar(tk.Canvas):
         self._draw()
 
     def set(self, frac):
-        """frac None reads as nothing done, which is what an idle bar is."""
-        self._frac = max(0.0, min(1.0, float(frac or 0.0)))
-        self._draw()
+        """frac None reads as nothing done, which is what an idle bar is.
+
+        Redrawn only when the fill is what is on the bar and it moved: a map
+        or a painted view does not draw the fraction at all, and every other
+        input to _draw redraws through its own setter or <Configure>.
+        """
+        want = max(0.0, min(1.0, float(frac or 0.0)))
+        if want != self._frac:
+            self._frac = want
+            if self._paint is None and not self._runs:
+                self._draw()
         return self._frac
 
     def set_cells(self, cells):
@@ -999,9 +1039,6 @@ class FocusAnimator:
     # is looking, not what it found.
     NAVY = "#26467d"            # the island lead-in
     PROBE = "#1b3f8f"           # a probe: in flight, and solid when it lands
-    # ...and a lighter one for the moment a probe SUCCEEDS, where the point is
-    # that it stands out from the bar it is about to become part of.
-    PROBE_LIT = "#4f86e8"
 
     def __init__(self, strip):
         self.strip = strip
@@ -1621,7 +1658,8 @@ class Tip:
 # not still arrive, and a trampoline the collector has taken is not a callback
 # that does nothing - it is a call into freed memory, which on the first attempt
 # here took the interpreter down with a GIL error rather than an exception. They
-# are a few dozen bytes each and a strip is opened a handful of times.
+# are a few dozen bytes each, two a strip, and a strip is opened a handful of
+# times.
 _WIN_EVENT_CALLBACKS = []
 
 
@@ -3978,9 +4016,8 @@ class MiniMonitor(tk.Toplevel):
         """Fill the block in. Guarded, because this runs on the 80 ms drain.
 
         An encode reports about once a second and the drain is twelve times
-        that, so eleven of every twelve calls have nothing to say - and
-        SlimBar.set redraws the canvas whatever it is handed. See set_paint
-        for what unguarded redrawing on a clock cost the last time.
+        that, so eleven of every twelve calls have nothing to say. See
+        set_paint for what unguarded redrawing on a clock cost the last time.
         """
         head = str(head or "")
         if head != self._bg_head_text:
@@ -5117,7 +5154,7 @@ class MiniMonitor(tk.Toplevel):
             u32 = ctypes.windll.user32
             if self._front_hook:
                 u32.UnhookWinEvent(wintypes.HANDLE(self._front_hook))
-            self._front_hook = self._front_cb = None
+            self._front_hook = None
             if self._proto is None:
                 return False
             u32.GetForegroundWindow.restype = wintypes.HWND
@@ -5129,8 +5166,12 @@ class MiniMonitor(tk.Toplevel):
                                                ctypes.byref(pid))
             if not tid or pid.value == os.getpid():
                 return False    # our own window is never what is in the way
-            self._front_cb = self._proto(self._on_front_moved)
-            _WIN_EVENT_CALLBACKS.append(self._front_cb)
+            # ONE CALLBACK PER STRIP, re-aimed with each new hook. This runs
+            # on every change of foreground window, and a fresh trampoline
+            # each time kept one more for the life of the process per alt-tab.
+            if self._front_cb is None:
+                self._front_cb = self._proto(self._on_front_moved)
+                _WIN_EVENT_CALLBACKS.append(self._front_cb)
             self._front_hook = u32.SetWinEventHook(
                 0x800B, 0x800B, None, self._front_cb, pid.value, tid, 0x0002)
         except Exception:
@@ -5245,6 +5286,74 @@ class MiniMonitor(tk.Toplevel):
 # ---------------------------------------------------------------------------
 # The application
 # ---------------------------------------------------------------------------
+
+
+# How often an encode queued behind a clash looks again.
+ENCODE_GATE_SECONDS = 2.0
+
+
+def _on_optical(path):
+    """Is this path on an optical drive? Windows only; False when unsure."""
+    if os.name != "nt":
+        return False
+    root = Path(path).anchor
+    if not root:
+        return False
+    try:
+        import ctypes
+        return ctypes.windll.kernel32.GetDriveTypeW(root) == 5  # DRIVE_CDROM
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
+# The Advanced toggle's two faces, shared by every window that has one.
+ADV_SHOW = "Advanced  \u25b8"
+ADV_HIDE = "Advanced  \u25be"
+
+
+def refit(win, body):
+    """As tall as what is open now, up to the screen - in place, not moved
+    back beside the main window the way fit_to_screen places a new one.
+
+    Shared by every window whose cards come and go - an Advanced section, a
+    route that hides a card. It was AutoWindow._refit until 23 Nov, when the
+    rip-this-disc window got the same Advanced section and the same need.
+    """
+    try:
+        body.fit_content()
+        win.update_idletasks()
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+        sh = win.winfo_screenheight()
+        h = min(h, max(240, sh - 90))
+        top = win.winfo_y()
+        if top + h + 45 > sh:
+            top = max(0, sh - h - 45)
+        win.geometry(f"{w}x{h}+{win.winfo_x()}+{top}")
+    except tk.TclError:
+        pass
+
+
+def repaint_after_save(win):
+    """win.refresh(), once the click that changed a setting has saved it.
+
+    A variable's trace fires when ttk SETS it - before the checkbutton's own
+    command runs, and that command is what writes app.settings. Found in
+    review 23 Nov: so a refresh straight from the trace read the old value,
+    and ticking "Make a compressed copy too" left the quality-search box
+    greyed and the mode line saying lossless, the opposite of what was just
+    ticked, in Rip this disc and in the auto-rip window alike. Idle comes
+    after the click has finished.
+    """
+    def later():
+        try:
+            if win.winfo_exists():
+                win.refresh()
+        except tk.TclError:
+            pass
+    try:
+        win.after_idle(later)
+    except tk.TclError:
+        pass                    # the window has gone; nothing to repaint
 
 
 def fit_to_screen(win, near=None, margin=90):
@@ -5369,6 +5478,37 @@ def progressive(label):
     return name
 
 
+def first_sentence(text, limit=170):
+    """The first sentence of a help text, for the line beside its setting.
+
+    A settings row printed the whole SETTING_HELP paragraph inline - fifteen
+    wrapped lines for some - and the same paragraph again in the label's
+    tooltip, so a tab of sixty rows was mostly prose (audited 23 Nov). The
+    row says what the setting is; the tooltip still has all of it.
+    """
+    s = " ".join(str(text or "").split())
+    if not s:
+        return ""
+    cut = -1
+    i = 0
+    while True:
+        i = s.find(". ", i)
+        if i < 0:
+            break
+        # "e.g. " and "1. " are not the end of a sentence.
+        if i >= 20 and not s[max(0, i - 3):i].lower().endswith(("e.g", "i.e")):
+            cut = i + 1
+            break
+        i += 2
+    if 0 < cut <= limit:
+        return s[:cut]
+    if len(s) <= limit:
+        return s
+    room = s[:limit]
+    room = room[:room.rfind(" ")] if " " in room else room
+    return room.rstrip(" ,;:-") + " ..."
+
+
 class OptionRows:
     """A column of label-and-control rows, each bound straight to a setting.
 
@@ -5395,10 +5535,16 @@ class OptionRows:
                   wraplength=int(self.width * self.app.sc)).grid(
             row=self.r, column=1, sticky="w", padx=(10, 0), pady=3)
 
-    def choice(self, text, dotted, values=None, tip="", note=""):
+    def choice(self, text, dotted, values=None, tip="", note="",
+               editable=False):
+        """A dropdown row. `editable` for a setting that takes one of the
+        offered keywords OR a value of its own (video.titles: largest, main,
+        all, or "1,3") - offered, so nobody has to guess the keywords, and
+        still typeable. Saved on pick, on Return and on leaving the box."""
         var = self.app.shared_var(dotted, tk.StringVar)
         self._label(text, tip or self.app.dr.SETTING_HELP.get(dotted, ""))
-        box = ttk.Combobox(self.body, textvariable=var, state="readonly",
+        box = ttk.Combobox(self.body, textvariable=var,
+                           state="normal" if editable else "readonly",
                            width=12,
                            values=[str(v) for v in
                                    (values
@@ -5407,6 +5553,10 @@ class OptionRows:
         box.grid(row=self.r, column=1, sticky="w")
         box.bind("<<ComboboxSelected>>",
                  lambda e: self.app._set_and_save(dotted, var.get()))
+        if editable:
+            for seq in ("<FocusOut>", "<Return>"):
+                box.bind(seq, lambda e: self.app._set_and_save(
+                    dotted, var.get().strip()))
         self.r += 1
         if note:
             self._note(note)
@@ -5414,6 +5564,10 @@ class OptionRows:
         return box
 
     def number(self, text, dotted, suffix="", tip="", width=6):
+        # THE SHARED VARIABLE, not one of its own. A setting can be on screen
+        # in more than one place - this row and its row on the settings tab -
+        # and two variables for one setting means typing in one and watching
+        # the other go on showing the old value until a restart.
         var = self.app.shared_var(dotted, tk.StringVar)
         self._label(text, tip or self.app.dr.SETTING_HELP.get(dotted, ""))
         holder = ttk.Frame(self.body, style="Card.TFrame")
@@ -5462,6 +5616,21 @@ class OptionRows:
             tip = spec[2] if len(spec) > 2 else ""
             cb = self.flag(text, dotted, tip, parent=holder)
             if i and out:
+                cb.pack_configure(padx=(int(gap * self.app.sc), 0))
+            out.append(cb)
+        return out
+
+    def flag_row(self, *specs, gap=18):
+        """flag_pair for any number of ticks: one decision with several
+        parts (which kinds of disc auto-rip takes), one row."""
+        holder = ttk.Frame(self.body, style="Card.TFrame")
+        holder.grid(row=self.r, column=0, columnspan=2, sticky="w", pady=2)
+        self.r += 1
+        out = []
+        for spec in specs:
+            cb = self.flag(spec[0], spec[1], spec[2] if len(spec) > 2 else "",
+                           parent=holder)
+            if out:
                 cb.pack_configure(padx=(int(gap * self.app.sc), 0))
             out.append(cb)
         return out
@@ -5582,23 +5751,11 @@ class OptionRows:
         through are one decision, and a tick three rows above the thing it
         governs reads as unrelated to it.
         """
-        # THE SHARED VARIABLE, not one of its own. A setting can be on screen
-        # in more than one place - this row and its row on the settings tab -
-        # and two variables for one setting means typing in one and watching
-        # the other go on showing the old value until a restart.
-        var = self.app.shared_var(dotted, tk.StringVar)
-        self._label(text, tip or self.app.dr.SETTING_HELP.get(dotted, ""))
-        holder = ttk.Frame(self.body, style="Card.TFrame")
-        holder.grid(row=self.r, column=1, sticky="w")
-        ent = ttk.Entry(holder, textvariable=var, width=width)
-        ent.pack(side="left")
-        for seq in ("<FocusOut>", "<Return>"):
-            ent.bind(seq, lambda e: self.app._set_and_save(dotted, var.get()))
+        ent = self.number(text, dotted, tip=tip, width=width)
         if flag:
             cb = self.flag(flag[0], flag[1],
-                           flag[2] if len(flag) > 2 else "", parent=holder)
+                           flag[2] if len(flag) > 2 else "", parent=ent.master)
             cb.pack_configure(padx=(int(14 * self.app.sc), 0))
-        self.r += 1
         if note:
             self._note(note)
             self.r += 1
@@ -5951,17 +6108,34 @@ class DiscWindow(tk.Toplevel):
     for the image alone; and a stream MakeMKV reads but refuses to write should
     be able to go straight to ffmpeg.
 
-    Same shape as the auto-rip and auto-encode windows, and every control here
-    is the same variable as the row on the settings tab, so neither can get out
-    of step with the other.
+    Same shape as the auto-rip window, and every control here is the same
+    variable as the row on the settings tab, so neither can get out of step
+    with the other.
+
+    AUDITED 23 Nov, and four things changed:
+    - Titles and Naming were bound to general.auto_titles / auto_naming, which
+      only auto_rip_loop reads - it copies them into video.titles and
+      video.naming before it starts. A single rip reads those two directly, so
+      both rows did nothing on the one route this window starts.
+    - "Full decrypted backup" saved video.mode = backup for good, so the next
+      "Rip it normally" quietly made a backup as well. The route belongs to
+      this run, like the other four.
+    - It could not say "and compress it", which is the decision a rip most
+      often turns on. It only reported what the tabs had decided.
+    - The ladder, the speeds and the naming scheme are set once and were always
+      on show. They are under Advanced now, as in the auto-rip window, and
+      each route says what it does in one line, with the rest in its tooltip.
     """
 
+    # (key, label, the line under it, the tooltip)
     ROUTES = (
         ("normal", "Rip it normally",
+         "MakeMKV saves the titles; the ladder under Advanced takes over if "
+         "it cannot.",
          "Ask MakeMKV for the titles and save them, with the fallback ladder "
-         "below if that fails. What the button used to do, and the right "
-         "answer for a disc in good condition."),
+         "if that fails. The right answer for a disc in good condition."),
         ("salvage", "Image it and rebuild the film",
+         "Read what the disc will give, then repair and rebuild the film.",
          "Read what the disc WILL give, skip what it will not, measure what "
          "is actually wrong with the result, repair it, and mux around "
          "anything that cannot be repaired. Slower to start and it does not "
@@ -5969,19 +6143,26 @@ class DiscWindow(tk.Toplevel):
          "damaged disc. Go straight here when a title rip has already failed "
          "once."),
         ("image", "Just make an image",
+         "Read the disc into an .iso, with a map of what was and was not read.",
          "Read the disc into an .iso with a map beside it saying what was "
          "and was not got, and stop there. Resumable, and a second run - on "
          "another drive - attempts only what is still missing."),
         ("remux", "Mux it with ffmpeg",
+         "ffmpeg reads the disc instead, for a stream MakeMKV will not write.",
          "Skip MakeMKV's muxer entirely and let ffmpeg read the disc "
          "structure. For a stream MakeMKV reads perfectly and then refuses to "
          "write, which it does over timecodes that run backwards."),
         ("backup", "Full decrypted backup",
+         "The whole disc as a decrypted folder. Gets past BD+, not read errors.",
          "Copy the whole disc as a decrypted BDMV/VIDEO_TS folder. Gets past "
          "BD+ and playlist trouble a title rip cannot; does NOT help with "
          "read errors, because it passes over the same sectors and copies "
-         "every extra first."),
+         "every extra first. For this run only: the next rip is a rip."),
     )
+
+    # The routes whose output is a film the tail can compress. An image is an
+    # .iso and a backup is a folder of the disc's own files; neither is encoded.
+    ENCODES = ("normal", "salvage", "remux")
 
     def __init__(self, app):
         super().__init__(app)
@@ -5993,33 +6174,55 @@ class DiscWindow(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.route = tk.StringVar(value="normal")
 
-        card = Card(self, "How to get it off")
+        # Bottom first, for the same reason as the auto-rip window: a footer
+        # packed last is the first thing off the end of a window that has
+        # outgrown the screen. FIRST in the code as well as at the bottom -
+        # it was packed after the cards, which is last, until 22 Nov.
+        self.foot = ttk.Frame(self, style="Card.TFrame")
+        self.foot.pack(side="bottom", fill="x", padx=12, pady=(4, 14))
+        self.btn_start = ttk.Button(self.foot, text="Start",
+                                    command=self.start)
+        self.btn_start.pack(side="left")
+        ttk.Button(self.foot, text="Close",
+                   command=self.close).pack(side="right")
+
+        # What gets squeezed scrolls - but only once it has to. The window is
+        # sized to what is open, so with Advanced shut there is no bar at all.
+        self.body = Scrollable(self, bg=CLR["card"], style="Card.TFrame",
+                               bar_as_needed=True)
+        self.body.pack(fill="both", expand=True)
+        holder = self.body.inner
+
+        card = Card(holder, "How to get it off")
         card.pack(fill="x", padx=12, pady=(12, 8))
-        for key, label, blurb in self.ROUTES:
+        for key, label, line, tip in self.ROUTES:
             rb = ttk.Radiobutton(card.body, text=label, value=key,
                                  variable=self.route,
                                  style="Card.TRadiobutton",
                                  command=self.refresh)
             rb.pack(anchor="w", pady=(4, 0))
-            ttk.Label(card.body, text=blurb, style="Muted.TLabel",
+            Tip(rb, tip)
+            ttk.Label(card.body, text=line, style="Muted.TLabel",
                       justify="left",
                       wraplength=int(560 * app.sc)).pack(anchor="w",
                                                          padx=(24, 0))
 
-        card = Card(self, "What to take off it")
+        card = Card(holder, "What to take off it")
         card.pack(fill="x", padx=12, pady=(0, 8))
         rows = OptionRows(app, card.body)
-        rows.choice("Titles", "general.auto_titles")
-        rows.choice("Naming", "general.auto_naming")
-        rows.flag("Leave out extras and menus", "general.feature_only")
-        rows.line("On a Blu-ray the film is about 70% of the disc; the rest "
-                  "is menus, trailers, deleted scenes and dubs. Which sectors "
-                  "those are is read out of the disc's own filesystem and "
-                  "playlists, so it needs no scan and costs nothing to work "
-                  "out.")
-        rows.flag("Automatically balance file size with quality",
-                  "video.crf_search")
+        # video.titles, NOT general.auto_titles - see the class docstring.
+        rows.choice("Titles", "video.titles",
+                    values=("largest", "main", "all"), editable=True,
+                    tip="largest = the biggest title, which is nearly always "
+                        "the film. main = the longest. all = every title "
+                        "over the minimum length. Or type title numbers, "
+                        "like 1,3 - Title list on the Rip tab shows them.")
+        rows.flag_pair(("Leave out extras and menus", "general.feature_only"),
+                       ("Make a compressed copy too", "video.compress"))
+        self.crf_cb = rows.flag("Automatically balance file size with quality",
+                                "video.crf_search")
         self.mode_lbl = rows.line("", "Disc.TLabel")
+        self._watch("video.compress", tk.BooleanVar)
 
         # HOW HARD TO TRY, and only for the routes it governs.
         #
@@ -6029,7 +6232,7 @@ class DiscWindow(tk.Toplevel):
         # band budget and the re-read passes are all inside it - and a setting
         # that silently governs a route while being hidden on it is the kind of
         # thing that reads as not applying.
-        self.eff_card = Card(self, "How hard to try")
+        self.eff_card = Card(holder, "How hard to try")
         self.eff_card.pack(fill="x", padx=12, pady=(0, 8))
         rows = OptionRows(app, self.eff_card.body)
         rows.choice("Effort", "video.salvage_effort")
@@ -6040,31 +6243,56 @@ class DiscWindow(tk.Toplevel):
         except AttributeError:                                   # Tk 8.5
             self.eff_var.trace("w", lambda *_a: self._say_effort())
 
-        self.fb_card = Card(self, "If it will not rip")
+        self.adv_btn = ttk.Button(holder, text=ADV_SHOW,
+                                  command=self._toggle_advanced)
+        self.adv_btn.pack(anchor="w", padx=12, pady=(0, 10))
+        self.adv = ttk.Frame(holder, style="Card.TFrame")
+
+        self.fb_card = Card(self.adv, "If it will not rip")
         self.fb_card.pack(fill="x", padx=12, pady=(0, 8))
         rows = OptionRows(app, self.fb_card.body)
         rows.order("In this order", "general.fallback_order",
-                   self.dr.FALLBACK_STAGES)
+                   self.dr.FALLBACK_STAGES,
+                   tip="What happens after MakeMKV has failed on a title, in "
+                       "the order it happens. Reorder it or switch rungs off.")
         rows.text("Speeds to fall back through", "video.stall_slow_x",
                   width=14,
                   note="Multiples of 1x, in order. Empty means never cap.",
                   flag=("Read slower in difficult sections",
                         "video.slow_on_stall"))
 
-        # Bottom first, for the same reason as the auto-rip window: a footer
-        # packed last is the first thing off the end of a window that has
-        # outgrown the screen.
-        self.foot = ttk.Frame(self, style="Card.TFrame")
-        self.foot.pack(side="bottom", fill="x", padx=12, pady=(4, 14))
-        self.btn_start = ttk.Button(self.foot, text="Start",
-                                    command=self.start)
-        self.btn_start.pack(side="left")
-        ttk.Button(self.foot, text="Close",
-                   command=self.close).pack(side="right")
+        self.names_card = Card(self.adv, "Names")
+        self.names_card.pack(fill="x", padx=12, pady=(0, 8))
+        rows = OptionRows(app, self.names_card.body)
+        # video.naming, NOT general.auto_naming - see the class docstring.
+        rows.choice("Naming", "video.naming")
 
+        # FILLED IN BEFORE IT IS MEASURED, as in the auto-rip window: the
+        # summary line is empty until refresh runs.
+        self._shown = False
+        self.refresh()
+        self.body.fit_content()
         self.update_idletasks()
         fit_to_screen(self, app)
-        self.refresh()
+        self._shown = True
+
+    def _watch(self, dotted, kind):
+        """Repaint when a setting this window depends on changes, wherever it
+        was changed from - this window, the tab, or a mode."""
+        var = self.app.shared_var(dotted, kind)
+        try:
+            var.trace_add("write", lambda *_a: repaint_after_save(self))
+        except AttributeError:                                   # Tk 8.5
+            var.trace("w", lambda *_a: repaint_after_save(self))
+
+    def _toggle_advanced(self):
+        if self.adv.winfo_ismapped():
+            self.adv.pack_forget()
+            self.adv_btn.configure(text=ADV_SHOW)
+        else:
+            self.adv.pack(fill="x", after=self.adv_btn)
+            self.adv_btn.configure(text=ADV_HIDE)
+        refit(self, self.body)
 
     def _say_effort(self):
         """The three numbers the chosen level resolves to, spelled out.
@@ -6083,22 +6311,50 @@ class DiscWindow(tk.Toplevel):
         except tk.TclError:
             pass
 
-    def refresh(self):
+    def summary(self, letter, route):
+        """Where it goes and what comes out, in one line. Pure apart from the
+        settings, so it is tested without a window."""
         dr = self.dr
+        s = self.app.settings
+        if not letter:
+            return "No drive selected - pick one on the Rip tab."
+        v = dict(dr.sget(s, "video"))
+        kind = {"image": ".iso image and its map",
+                "backup": "decrypted copy of the whole disc"}.get(
+            route, "lossless MKV")
+        what = kind
+        if route in self.ENCODES and v.get("compress"):
+            what += f" + {v.get('vcodec', '?')} copy"
+            langs = [f"{v.get(k) or 'all'} {n}"
+                     for k, n in (("audio_langs", "audio"),
+                                  ("sub_langs", "subtitles"))
+                     if str(v.get(k) or "all") != "all"]
+            if langs:
+                what += " (" + ", ".join(langs) + ")"
+        try:
+            out = str(dr.out_dir_for(s, "bluray"))
+        except Exception:                                    # noqa: BLE001
+            out = str(dr.sget(s, "general.out_dir", "") or "?")
+        return f"{letter}:  ->  {out}   ·   {what}"
+
+    def refresh(self):
         letter = self.app.current_letter()
-        v = dict(dr.sget(self.app.settings, "video"))
         route = self.route.get()
-        self.mode_lbl.configure(
-            text=(f"{letter}:  " if letter else "No drive selected.  ")
-            + (f"[{v['vcodec']} q{v['quality']}]" if v.get("compress")
-               else "[lossless remux, no re-encode]"))
-        # The ladder only applies to the route that has one. Put back
-        # BEFORE the buttons, by name - counting pack slaves to find the right
+        try:
+            self.mode_lbl.configure(text=self.summary(letter, route))
+            comp = bool(self.dr.sget(self.app.settings, "video.compress"))
+            self.crf_cb.configure(
+                state="normal" if comp and route in self.ENCODES
+                else "disabled")
+        except tk.TclError:
+            return
+        # The ladder only applies to the route that has one. Put back BEFORE
+        # the names card, by name - counting pack slaves to find the right
         # neighbour breaks the moment anything else is added to the window.
         try:
             if route == "normal":
                 self.fb_card.pack(fill="x", padx=12, pady=(0, 8),
-                                  before=self.foot)
+                                  before=self.names_card)
             else:
                 self.fb_card.pack_forget()
         except tk.TclError:
@@ -6110,8 +6366,7 @@ class DiscWindow(tk.Toplevel):
         try:
             if route in ("salvage", "image"):
                 self.eff_card.pack(fill="x", padx=12, pady=(0, 8),
-                                   before=self.fb_card if route == "normal"
-                                   else self.foot)
+                                   before=self.adv_btn)
                 self._say_effort()
             else:
                 self.eff_card.pack_forget()
@@ -6121,6 +6376,8 @@ class DiscWindow(tk.Toplevel):
             state="disabled" if (self.app.worker
                                  and self.app.worker.is_alive())
             else "normal")
+        if getattr(self, "_shown", False):
+            refit(self, self.body)
 
     def start(self):
         app, dr = self.app, self.dr
@@ -6135,13 +6392,14 @@ class DiscWindow(tk.Toplevel):
         started = False
         if route == "normal":
             started = app._run_bg("Ripping disc", dr.do_rip, app.settings,
-                                  letter, rip=True)
+                                  letter, rip=True, uses=app._rip_uses())
         elif route == "salvage":
             ns = dr._Args(drive=letter, out=None, skip="", wait_minutes=30,
                           no_wait=False, feature=None, no_verify=False,
                           no_langs=False, yes=True)
             started = app._run_bg("Salvaging disc", dr.cmd_salvage,
-                                  app.settings, ns, rip=True)
+                                  app.settings, ns, rip=True,
+                                  uses=app._rip_uses())
         elif route == "image":
             ns = dr._Args(drive=letter, out=None, passes=3,
                           block=dr.read_block_sectors(app.settings),
@@ -6150,7 +6408,7 @@ class DiscWindow(tk.Toplevel):
                           retry_skipped=False, forget_dead=False,
                           feature=None, no_verify=False, yes=True)
             started = app._run_bg("Imaging disc", dr.cmd_image, app.settings,
-                                  ns, rip=True)
+                                  ns, rip=True, uses=("drive",))
         elif route == "remux":
             # The ROOT of the drive, with the separator. "D:" alone means
             # "whatever the current directory on D: happens to be", which is
@@ -6160,14 +6418,22 @@ class DiscWindow(tk.Toplevel):
                           playlist=None,
                           no_langs=False, yes=True)
             started = app._run_bg("Muxing disc", dr.cmd_remux, app.settings,
-                                  ns, rip=True)
+                                  ns, rip=True, uses=("drive",))
         elif route == "backup":
-            # The mode is a setting, and this window is the place somebody
-            # asked for it - so it is set, saved, and visible on the tab
-            # afterwards rather than being a hidden one-off.
-            app._set_and_save("video.mode", "backup")
-            started = app._run_bg("Backing up disc", dr.do_rip, app.settings,
-                                  letter, rip=True)
+            # THIS RUN'S MODE, NOT THE SETTING. Until 23 Nov this saved
+            # video.mode = backup, on the reasoning that it should be visible
+            # on the tab afterwards - and it was visible as the mode of every
+            # later "Rip it normally", which made a backup instead of a rip.
+            # A route picked from five radio buttons is a choice for this
+            # disc; the other four never touched a setting either.
+            s = copy.deepcopy(app.settings)
+            dr.sset(s, "video.mode", "backup")
+            # THE DRIVE ONLY: a backup never encodes - do_rip returns from
+            # its backup branch before any of that. Found in review 23 Nov:
+            # with compress on it claimed the encoder too, so an encode
+            # started beside it waited for the whole backup.
+            started = app._run_bg("Backing up disc", dr.do_rip, s,
+                                  letter, rip=True, uses=("drive",))
         if started:
             self.close()
         else:
@@ -6203,17 +6469,64 @@ class AutoWindow(tk.Toplevel):
         self.transient(app)
         self.protocol("WM_DELETE_WINDOW", self.close)
 
-        card = Card(self, "What to take off each disc")
+        # PACKED FIRST, AND AT THE BOTTOM. Tk gives space in packing order, so
+        # a footer packed last is the first thing to fall off the end of a
+        # window that has grown - which is exactly what happened: the window
+        # ran past the bottom of the screen and Start went with it, leaving no
+        # way to start an auto-rip at all. Bottom-first reserves it, so
+        # content is what gets squeezed. AND FIRST IN THE CODE: from 28 Aug
+        # this comment sat above a footer packed after the four cards - last -
+        # and on 22 Nov the window opened with Start off the bottom again.
+        foot = ttk.Frame(self, style="Card.TFrame")
+        foot.pack(side="bottom", fill="x", padx=12, pady=(4, 14))
+        self.btn_start = ttk.Button(foot, text="Start auto-rip",
+                                    command=self.start)
+        self.btn_start.pack(side="left")
+        ttk.Button(foot, text="Close", command=self.close).pack(side="right")
+
+        # ...and what gets squeezed scrolls, rather than being cut off: the
+        # cards are taller than some screens, and the last of them is where
+        # the email settings are.
+        self.body = Scrollable(self, bg=CLR["card"], style="Card.TFrame",
+                               bar_as_needed=True)
+        self.body.pack(fill="both", expand=True)
+        holder = self.body.inner
+
+        # WHAT DECIDES THE SHAPE OF A RUN, ON SHOW; THE REST UNDER ADVANCED.
+        # Asked for 22 Nov: the window went off the screen again with the
+        # email rows in it, and "only a scrollbar if the advanced section is
+        # expanded". What somebody changes before walking away is what to take
+        # off a disc, when to stop and how to be told; how hard to fight a bad
+        # disc, what files are called and the end-of-run sound are set once.
+        card = Card(holder, "What to take off each disc")
         card.pack(fill="x", padx=12, pady=(12, 8))
         rows = OptionRows(app, card.body)
         rows.choice("Titles", "general.auto_titles")
-        rows.choice("Naming", "general.auto_naming")
+        # COMPRESS ON SHOW, audited 23 Nov. Whether each film also gets a
+        # compressed copy is the decision that most changes what a run leaves
+        # behind - in disk space and in hours - and this window could only
+        # report it. The quality search beside it means nothing without it,
+        # so it is greyed out rather than offered.
         rows.flag_pair(("Leave out extras and menus", "general.feature_only"),
-                       ("Automatically balance file size with quality",
-                        "video.crf_search"))
+                       ("Make a compressed copy too", "video.compress"))
+        self.crf_cb = rows.flag("Automatically balance file size with quality",
+                                "video.crf_search")
         self.mode_lbl = rows.line("", "Disc.TLabel")
+        var = app.shared_var("video.compress", tk.BooleanVar)
+        try:
+            var.trace_add("write", lambda *_a: repaint_after_save(self))
+        except AttributeError:                                   # Tk 8.5
+            var.trace("w", lambda *_a: repaint_after_save(self))
 
-        card = Card(self, "When a disc gives trouble")
+        self._when_to_stop(holder)
+        self._being_told(holder)
+
+        self.adv_btn = ttk.Button(holder, text=self.ADV_SHOW,
+                                  command=self._toggle_advanced)
+        self.adv_btn.pack(anchor="w", padx=12, pady=(0, 10))
+        self.adv = ttk.Frame(holder, style="Card.TFrame")
+
+        card = Card(self.adv, "When a disc gives trouble")
         card.pack(fill="x", padx=12, pady=(0, 8))
         rows = OptionRows(app, card.body)
         rows.number("Extra attempts per disc", "general.auto_retries",
@@ -6258,9 +6571,38 @@ class AutoWindow(tk.Toplevel):
                   flag=("Read slower in difficult sections",
                         "video.slow_on_stall"))
 
-        card = Card(self, "When to stop")
+        card = Card(self.adv, "Names and sounds")
         card.pack(fill="x", padx=12, pady=(0, 8))
         rows = OptionRows(app, card.body)
+        # WHICH DISCS, which nothing in this window could say until 23 Nov:
+        # auto_rip_loop skips a kind that is switched off, and the only place
+        # to switch one was the General tab.
+        rows.flag_row(("Audio CDs", "general.auto_audio"),
+                      ("DVDs and Blu-rays", "general.auto_video"),
+                      ("Data discs", "general.auto_data"))
+        rows.choice("Naming", "general.auto_naming")
+        rows.choice("The whole run finishing", "alerts.on_all_done",
+                    values=self.dr.ALERT_MODES)
+        rows.line("Everything else about alerts - per-disc chimes, the stall "
+                  "alarm, sounds, volume, voice - is on the Alerts tab, with "
+                  "a Test button.")
+
+        # FILLED IN BEFORE IT IS MEASURED: the mode line and the email line
+        # are empty until these run, and filled in after the window had
+        # taken its size they grew it by two lines it did not have room for.
+        self._say_email()
+        self.refresh()
+        self.body.fit_content()
+        self.update_idletasks()
+        fit_to_screen(self, app)
+
+    ADV_SHOW = ADV_SHOW
+    ADV_HIDE = ADV_HIDE
+
+    def _when_to_stop(self, holder):
+        card = Card(holder, "When to stop")
+        card.pack(fill="x", padx=12, pady=(0, 8))
+        rows = OptionRows(self.app, card.body)
         rows.number("Give up waiting after", "general.auto_wait_minutes",
                     "minutes (0 = wait for ever)")
         rows.number("Stop after", "general.auto_stop_after",
@@ -6270,46 +6612,126 @@ class AutoWindow(tk.Toplevel):
                        ("Shut the computer down when the run ends",
                         "general.shutdown_after"))
 
-        card = Card(self, "Being told about it")
+    def _being_told(self, holder):
+        card = Card(holder, "Being told about it")
         card.pack(fill="x", padx=12, pady=(0, 8))
-        rows = OptionRows(app, card.body)
+        rows = OptionRows(self.app, card.body)
         rows.flag("Alerts on", "alerts.enabled")
-        # The two that matter to somebody who has walked away: it finished,
-        # and it is stuck. Per-disc chimes and every other alert setting are
-        # on the Alerts tab.
-        rows.choice("The whole run finishing", "alerts.on_all_done",
-                    values=self.dr.ALERT_MODES)
-        rows.line("Everything else about alerts - per-disc chimes, the stall "
-                  "alarm, sounds, volume, voice - is on the Alerts tab, with "
-                  "a Test button.")
+        # EMAIL, asked for 22 Nov: it finished, and it needs you, for somebody
+        # who has left the building. The address is the switch; see
+        # dr.email_alert.
+        rows.text("Email me at", "alerts.email_to", width=30)
+        rows.flag_pair(("When a disc is done", "alerts.email_on_done"),
+                       ("When it needs me", "alerts.email_on_problem"))
+        self._password_row(rows)
+        self.email_lbl = rows.line("")
 
-        # PACKED FIRST, AND AT THE BOTTOM. Tk gives space in packing order, so
-        # a footer packed last is the first thing to fall off the end of a
-        # window that has grown - which is exactly what happened: the window
-        # ran past the bottom of the screen and Start went with it, leaving no
-        # way to start an auto-rip at all. Bottom-first reserves it, so
-        # content is what gets squeezed.
-        foot = ttk.Frame(self, style="Card.TFrame")
-        foot.pack(side="bottom", fill="x", padx=12, pady=(4, 14))
-        self.btn_start = ttk.Button(foot, text="Start auto-rip",
-                                    command=self.start)
-        self.btn_start.pack(side="left")
-        ttk.Button(foot, text="Close", command=self.close).pack(side="right")
+    def _toggle_advanced(self):
+        if self.adv.winfo_ismapped():
+            self.adv.pack_forget()
+            self.adv_btn.configure(text=self.ADV_SHOW)
+        else:
+            self.adv.pack(fill="x", after=self.adv_btn)
+            self.adv_btn.configure(text=self.ADV_HIDE)
+        self._refit()
 
-        self.update_idletasks()
-        fit_to_screen(self, app)
-        self.refresh()
+    def _refit(self):
+        """See refit: as tall as what is open now, up to the screen."""
+        refit(self, self.body)
+
+    def _password_row(self, rows):
+        """The mail account's app password: typed here, kept in Windows'
+        Credential Manager, never shown again and never in the config file,
+        which travels with the folder."""
+        rows._label("App password",
+                    "The password your mail provider makes for one app. "
+                    "Gmail's is at myaccount.google.com/apppasswords and "
+                    "needs 2-Step Verification on the account.")
+        holder = ttk.Frame(rows.body, style="Card.TFrame")
+        holder.grid(row=rows.r, column=1, sticky="w")
+        self.pw_var = tk.StringVar()
+        ttk.Entry(holder, textvariable=self.pw_var, show="*",
+                  width=22).pack(side="left")
+        ttk.Button(holder, text="Save",
+                   command=self._save_password).pack(side="left", padx=(8, 0))
+        ttk.Button(holder, text="Send a test",
+                   command=self._test_email).pack(side="left", padx=(8, 0))
+        rows.r += 1
+
+    def _email_to(self):
+        var = self.app.shared_var("alerts.email_to", tk.StringVar)
+        to = var.get().strip()
+        # Saved here as well: a click on a button does not always take the
+        # focus out of the box first, and that is when the box saves.
+        self.app._set_and_save("alerts.email_to", to)
+        return to
+
+    def _sender(self):
+        return (str(self.dr.sget(self.app.settings, "alerts.email_from", "")
+                    or "").strip() or self._email_to())
+
+    def _say_email(self, text=None):
+        if text is None:
+            text = ("An app password is saved." if self.dr.email_password()
+                    else "No app password is saved yet.")
+        self.email_lbl.configure(text=text)
+
+    def _save_password(self):
+        pw = "".join(self.pw_var.get().split())  # Gmail shows it in fours
+        if not pw:
+            self._say_email("Type the app password into the box first.")
+            return
+        if self.dr.email_password_save(self._sender(), pw):
+            self.pw_var.set("")
+            self._say_email("Saved in Windows' Credential Manager.")
+        else:
+            self._say_email("Windows would not keep it.")
+
+    def _test_email(self):
+        to = self._email_to()
+        if "@" not in to:
+            self._say_email("Put an address in first.")
+            return
+        self._say_email(f"Sending a test to {to}...")
+        done = []
+        settings = self.app.settings
+        dr = self.dr
+
+        def go():
+            done.append(dr.send_email(
+                settings, to, f"{dr.APP}: test",
+                f"This is the test from {dr.APP}'s auto-rip window. Emails "
+                f"like it come when a disc is done and when a run needs you."))
+
+        threading.Thread(target=go, daemon=True).start()
+
+        def wait():
+            if not self.winfo_exists():
+                return
+            if not done:
+                self.after(300, wait)
+                return
+            self._say_email(f"Sent - check {to}." if not done[0]
+                            else f"Did not send: {done[0]}")
+
+        self.after(300, wait)
 
     def refresh(self):
         dr = self.dr
         mode = dr.mode_of(self.app.settings)
         spec = dr.MODES.get(mode)
         v = dict(dr.sget(self.app.settings, "video"))
-        self.mode_lbl.configure(
-            text=(f"{spec['label']} mode: {spec['blurb']}" if spec
-                  else "Custom settings - whatever the tabs currently say.")
-            + (f"   [{v['vcodec']} q{v['quality']}]" if v.get("compress")
-               else "   [lossless remux, no re-encode]"))
+        try:
+            self.mode_lbl.configure(
+                text=(f"{spec['label']} mode: {spec['blurb']}" if spec
+                      else "Custom settings - whatever the tabs currently "
+                           "say.")
+                + (f"   [{v['vcodec']} q{v['quality']}]" if v.get("compress")
+                   else "   [lossless remux, no re-encode]"))
+            self.crf_cb.configure(
+                state="normal" if v.get("compress") else "disabled")
+        except tk.TclError:
+            return
         self.btn_start.configure(
             state="disabled" if (self.app.worker
                                  and self.app.worker.is_alive()) else "normal")
@@ -6320,7 +6742,8 @@ class AutoWindow(tk.Toplevel):
         if not self.app.speed_ok("Auto-rip"):
             return
         if self.app._run_bg("Auto-rip", self.dr.auto_rip_loop,
-                            self.app.settings, rip=True):
+                            self.app.settings, rip=True,
+                            uses=self.app._rip_uses(auto=True)):
             self.close()
         else:
             self.refresh()
@@ -6333,7 +6756,91 @@ class AutoWindow(tk.Toplevel):
             pass
 
 
-class BatchWindow(tk.Toplevel):
+def rips_folder(dr, settings, kind="bluray"):
+    """Where a rip of this kind actually lands, as a starting folder.
+
+    NOT video.out_dir read raw. That setting ships as "~/Videos/Rips" and is
+    never blank, and out_dir_for lets general.out_dir - the folder on the Rip
+    tab, the one every rip needs - win over a video.out_dir still at its
+    default. Read raw, the Retry window searched a folder no rip had been
+    written to and reported "Nothing to retry" over images it could not see,
+    and every file picker and Calibrate opened in the wrong place (audited
+    23 Nov).
+    """
+    try:
+        return Path(dr.out_dir_for(settings, kind)).expanduser()
+    except Exception:                                            # noqa: BLE001
+        return Path(os.path.expanduser(
+            str(dr.sget(settings, "general.out_dir", "") or "~")))
+
+
+class _PicksFilms:
+    """What the auto-encode and fit windows share: adding films to the list,
+    and counting what the list comes to off the main thread. The window
+    brings app, dr and _add."""
+
+    def add_folder(self):
+        got = filedialog.askdirectory(
+            title="Which folder?",
+            initialdir=str(rips_folder(self.dr, self.app.settings)))
+        if got:
+            self._add([got])
+
+    def add_files(self):
+        got = filedialog.askopenfilenames(
+            title="Which films?",
+            initialdir=str(rips_folder(self.dr, self.app.settings)),
+            filetypes=[("Video", "*.mkv *.mp4 *.m2ts *.ts *.m4v *.avi *.mov"),
+                       ("All files", "*.*")])
+        if got:
+            self._add(list(got))
+
+    def _count_off_thread(self, gen, targets, v, recurse, force,
+                          overrides=None):
+        """encode_targets and the bytes it comes to, on a thread; the answer
+        arrives on the main thread as a "worklist" event."""
+        dr = self.dr
+
+        def work():
+            try:
+                todo, skipped = dr.encode_targets(targets, v, recurse, force,
+                                                  overrides)
+                err = None
+            except OSError as e:
+                todo, skipped, err = [], [], str(e)
+            size = 0
+            for p in todo:
+                try:
+                    size += p.stat().st_size
+                except OSError:
+                    pass
+            self.app.ui_q.put(("worklist",
+                               (self, gen, todo, skipped, size, err)))
+        threading.Thread(target=work, daemon=True).start()
+
+
+def batch_encode_line(v):
+    """What an auto-encode will make of each film, in one line.
+
+    About the ENCODE, never the mode: cmd_encode_batch encodes whatever
+    video.compress says, so in Archival mode the line this replaced described
+    a lossless, nothing-re-encoded run above a Start button that re-encodes
+    every film in the list (audited 23 Nov).
+    """
+    v = v or {}
+    langs = [f"{v.get(k) or 'all'} {n}"
+             for k, n in (("audio_langs", "audio"), ("sub_langs", "subtitles"))
+             if str(v.get(k) or "all") != "all"]
+    return (f"Each film becomes {v.get('vcodec', '?')} at quality "
+            f"{v.get('quality', '?')} (HD {v.get('hd_quality', '?')})"
+            + (", balanced per film by the quality search"
+               if v.get("crf_search") else "")
+            + (", keeping " + " and ".join(langs) if langs
+               else ", keeping every language")
+            + ".")
+
+
+class BatchWindow(_PicksFilms, tk.Toplevel):
     """Auto-rip, with a hard drive where the optical drive usually is.
 
     The unattended part of auto-rip is not the disc - it is "here is a pile of
@@ -6369,6 +6876,15 @@ class BatchWindow(tk.Toplevel):
         # The folder walk runs on a worker; an answer from a superseded walk
         # must be dropped, not drawn.
         self._resolve_gen = 0
+
+        # BOTTOM FIRST, as in the other windows (audited 23 Nov): this one was
+        # the last still packing its footer after everything else, which is
+        # the first thing Tk drops when a window is taller than the screen.
+        foot = ttk.Frame(self, style="Card.TFrame")
+        foot.pack(side="bottom", fill="x", padx=12, pady=(4, 14))
+        self.btn_start = ttk.Button(foot, text="Start", command=self.start)
+        self.btn_start.pack(side="left")
+        ttk.Button(foot, text="Close", command=self.close).pack(side="right")
 
         card = Card(self, "What to work through",
                     "Films, or folders of them. A folder is searched all the "
@@ -6413,27 +6929,27 @@ class BatchWindow(tk.Toplevel):
         b.columnconfigure(0, weight=1)
         self.sum_lbl = ttk.Label(b, text="", style="Disc.TLabel",
                                  justify="left",
-                                 wraplength=int(640 * sc))
+                                 wraplength=int(560 * sc))
         self.sum_lbl.grid(row=0, column=0, sticky="w")
         self.skip_lbl = ttk.Label(b, text="", style="Muted.TLabel",
                                   justify="left",
-                                  wraplength=int(640 * sc))
+                                  wraplength=int(560 * sc))
         self.skip_lbl.grid(row=1, column=0, sticky="w", pady=(4, 0))
         self.own_lbl = ttk.Label(b, text="", style="Card.TLabel",
                                  justify="left", foreground=CLR["accent"],
-                                 wraplength=int(640 * sc))
+                                 wraplength=int(560 * sc))
         self.own_lbl.grid(row=5, column=0, sticky="w", pady=(6, 0))
         self.mode_lbl = ttk.Label(b, text="", style="Card.TLabel",
                                   justify="left",
-                                  wraplength=int(640 * sc))
+                                  wraplength=int(560 * sc))
         self.mode_lbl.grid(row=2, column=0, sticky="w", pady=(8, 0))
         self.rep_lbl = ttk.Label(b, text="", style="Card.TLabel",
                                  justify="left", foreground=CLR["warn"],
-                                 wraplength=int(640 * sc))
+                                 wraplength=int(560 * sc))
         self.rep_lbl.grid(row=3, column=0, sticky="w", pady=(8, 0))
         self.warn_lbl = ttk.Label(b, text="", style="Card.TLabel",
                                   justify="left", foreground=CLR["warn"],
-                                  wraplength=int(640 * sc))
+                                  wraplength=int(560 * sc))
         self.warn_lbl.grid(row=4, column=0, sticky="w", pady=(6, 0))
 
         opts = ttk.Frame(self, style="Card.TFrame")
@@ -6450,13 +6966,15 @@ class BatchWindow(tk.Toplevel):
                               command=self.refresh)
         cb2.pack(side="left", padx=16)
         self.search_var = app.shared_var("video.crf_search", tk.BooleanVar)
+        ovl = ttk.Frame(self, style="Card.TFrame")
+        ovl.pack(fill="x", padx=12, pady=(0, 4))
         cb4 = ttk.Checkbutton(
-            opts, text="Automatically balance file size with quality",
+            ovl, text="Automatically balance file size with quality",
             variable=self.search_var, style=app.cb_style,
             command=lambda: (app._set_and_save("video.crf_search",
                                                self.search_var.get()),
                              self.refresh()))
-        cb4.pack(side="left", padx=16)
+        cb4.pack(side="left")
         Tip(cb4, "Per film, rather than one quality setting for all of them: "
                  "sample a few passages, measure them, and use the smallest "
                  "size that still measures as good as the target. Costs a "
@@ -6466,6 +6984,17 @@ class BatchWindow(tk.Toplevel):
         Tip(cb2, "Off, a film whose encode is already there is skipped - which "
                  "is what lets this be stopped and started again without "
                  "redoing hours of work.")
+        # BESIDE THE QUALITY SEARCH: both decide how the time is spent, where
+        # the two above decide WHAT gets done. Shared with the settings tab.
+        self.overlap_var = app.shared_var("video.batch_overlap",
+                                          tk.BooleanVar)
+        cb5 = ttk.Checkbutton(
+            ovl, text="Start the next film while this one finishes",
+            variable=self.overlap_var, style=app.cb_style,
+            command=lambda: app._set_and_save("video.batch_overlap",
+                                              self.overlap_var.get()))
+        cb5.pack(side="left", padx=16)
+        Tip(cb5, app.dr.SETTING_HELP.get("video.batch_overlap", ""))
 
         # On its own line, because it is not the same kind of option as those
         # two: the others change what gets done, this one changes what is left
@@ -6501,12 +7030,10 @@ class BatchWindow(tk.Toplevel):
         Tip(rb2, "The space comes back immediately and there is no copy "
                  "anywhere afterwards.")
 
-        foot = ttk.Frame(self, style="Card.TFrame")
-        foot.pack(fill="x", padx=12, pady=(4, 14))
-        self.btn_start = ttk.Button(foot, text="Start", command=self.start)
-        self.btn_start.pack(side="left")
-        ttk.Button(foot, text="Close", command=self.close).pack(side="right")
-
+        # NATURAL SIZE, placed and not fixed: the summary lines are filled
+        # in after a background count, and a window held at the size it had
+        # before them squeezed the last row to a sliver. With the footer
+        # packed first, growing can only ever push content, never Start.
         self.update_idletasks()
         self.geometry(f"+{app.winfo_rootx() + 70}+{app.winfo_rooty() + 60}")
         self.refresh()
@@ -6524,24 +7051,6 @@ class BatchWindow(tk.Toplevel):
         return self.how_var.get() if self.replace_var.get() else None
 
     # -- the list ---------------------------------------------------------
-    def add_folder(self):
-        got = filedialog.askdirectory(
-            title="Which folder?",
-            initialdir=os.path.expanduser(
-                str(self.dr.sget(self.app.settings, "video.out_dir", "~"))))
-        if got:
-            self._add([got])
-
-    def add_files(self):
-        got = filedialog.askopenfilenames(
-            title="Which films?",
-            initialdir=os.path.expanduser(
-                str(self.dr.sget(self.app.settings, "video.out_dir", "~"))),
-            filetypes=[("Video", "*.mkv *.mp4 *.m2ts *.ts *.m4v *.avi *.mov"),
-                       ("All files", "*.*")])
-        if got:
-            self._add(list(got))
-
     def _add(self, paths):
         for p in paths:
             if p not in self.targets:
@@ -6619,24 +7128,8 @@ class BatchWindow(tk.Toplevel):
         v = dict(dr.sget(self.app.settings, "video"))
         targets = list(self.targets)
         rec, force = self.recurse_var.get(), self.force_var.get()
-        over = dict(self.overrides)
-
-        def work():
-            try:
-                todo, skipped = dr.encode_targets(targets, v, rec, force,
-                                                  over)
-                err = None
-            except OSError as e:
-                todo, skipped, err = [], [], str(e)
-            size = 0
-            for p in todo:
-                try:
-                    size += p.stat().st_size
-                except OSError:
-                    pass
-            self.app.ui_q.put(("worklist",
-                               (self, gen, todo, skipped, size, err)))
-        threading.Thread(target=work, daemon=True).start()
+        self._count_off_thread(gen, targets, v, rec, force,
+                               dict(self.overrides))
 
     def _resolved(self, gen, todo, skipped, size, err):
         """A finished count arriving on the main thread. Stale ones dropped."""
@@ -6666,13 +7159,7 @@ class BatchWindow(tk.Toplevel):
                 text=f"{len(self.skipped)} skipped: {shown}{more}")
         else:
             self.skip_lbl.configure(text="")
-        mode = dr.mode_of(self.app.settings)
-        spec = dr.MODES.get(mode)
-        self.mode_lbl.configure(
-            text=(f"{spec['label']} mode: {spec['blurb']}" if spec
-                  else "Custom settings - whatever the tabs currently say.")
-            + f"   [{v['vcodec']} q{v['quality']}, HD q{v['hd_quality']}]"
-            + ("   quality search on" if v.get("crf_search") else ""))
+        self.mode_lbl.configure(text=batch_encode_line(v))
         how = self.replace_mode()
         n = len(self.todo)
         if not how or not n:
@@ -6693,7 +7180,7 @@ class BatchWindow(tk.Toplevel):
                      f"{n} of them, {dr.human_size(size)} freed, and no copy "
                      "anywhere afterwards. One film at a time, so the space "
                      "comes back as the batch goes rather than at the end.")
-        notes = dr.MODE_NOTES.get(mode) or ()
+        notes = dr.MODE_NOTES.get(dr.mode_of(self.app.settings)) or ()
         # The mode note that matters here is the one about deleting originals,
         # and whether it applies is exactly what the option above decides - so
         # lead with which of the two is true rather than letting a warning
@@ -6756,8 +7243,12 @@ class BatchWindow(tk.Toplevel):
                  + ("the rip in progress carries on and this waits its turn "
                     "behind it. " if _busy
                     else "you can start a rip while it goes. ")
-                 + "Only one film is ever encoded at a time, and a disc "
-                   "finishing mid-batch gets its own encode done first.")
+                 + "Only one film's video is ever encoded at a time"
+                 + (" - the next film is prepared, and the last one "
+                    "finished, while it runs" if self.overlap_var.get()
+                    else "")
+                 + ", and a disc finishing mid-batch gets its own encode "
+                   "done first.")
         if not messagebox.askyesno(
                 self.dr.APP,
                 f"Encode {n} film(s)?\n\n{self.sum_lbl.cget('text')}\n\n"
@@ -6773,10 +7264,11 @@ class BatchWindow(tk.Toplevel):
         # for - what is queued, what is skipped, what happens to the originals -
         # was a decision to be made before starting, and none of it is worth
         # covering up the progress and the log that come next.
-        if self.app.run_in_queue(
+        if self.app.run_encode(
                 f"Auto-encode ({n} file{'s' if n != 1 else ''})",
                 self.dr.cmd_encode_batch, self.app.settings,
-                targets, rec, force, how, dict(self.overrides)):
+                targets, rec, force, how, dict(self.overrides),
+                inputs=targets, queue_always=True):
             self.close()
         else:
             self.refresh()
@@ -6855,14 +7347,20 @@ class CalibrateWindow(tk.Toplevel):
                                    "video.calibrate_crfs") or ""))
         ttk.Entry(r3, textvariable=self.crf_var, width=22).pack(
             side="left", padx=(8, 0))
+        # COMPUTED, audited 23 Nov. This said "Blank gives five: 22, 28,
+        # 34, 40, 46" as a constant, while calibration_crfs starts from
+        # video.quality - 18 by default, 19 in Portable - so the clips made
+        # never matched the numbers promised.
+        _blank = self.dr.calibration_crfs(
+            self.dr.sget(app.settings, "video.quality", 22))
         ttk.Label(howmany.body, style="Disc.TLabel", wraplength=560,
                   justify="left",
-                  text="Blank gives five: 22, 28, 34, 40, 46. Measured on "
-                       "animation those land near VMAF 99, 98, 95, 91 and 85 - "
-                       "so the last one is past the usual target, which is "
-                       "there so you can see what you are refusing as well as "
-                       "what you are accepting. More clips cost more encoding "
-                       "time and nothing else."
+                  text=f"Blank gives {len(_blank)}: "
+                       + ", ".join(str(c) for c in _blank)
+                       + " - from the quality setting up. The last ones are "
+                         "past the usual target, so you can see what you are "
+                         "refusing as well as what you are accepting. More "
+                         "clips cost more encoding time and nothing else."
                   ).pack(anchor="w", pady=(6, 0))
 
         out = Card(self, "The comparison")
@@ -6893,11 +7391,9 @@ class CalibrateWindow(tk.Toplevel):
             "of searching for a metric target.")
 
     def _choose(self):
-        base = str(self.dr.sget(self.app.settings, "video.out_dir")
-                   or "~/Videos/Rips")
         got = filedialog.askopenfilename(
             parent=self, title="A lossless remux to calibrate on",
-            initialdir=str(Path(base).expanduser()),
+            initialdir=str(rips_folder(self.dr, self.app.settings)),
             filetypes=[("Video", "*.mkv *.m2ts *.mp4 *.ts"), ("All", "*.*")])
         if not got:
             return
@@ -6929,7 +7425,8 @@ class CalibrateWindow(tk.Toplevel):
         self.btn_use.configure(state="disabled")
         self.note.configure(text="Encoding the comparison clips...")
         self.btn_make.configure(state="disabled")
-        self.app._run_bg("Calibrating", self._work, at, quiet=True)
+        self.app._run_bg("Calibrating", self._work, at, quiet=True,
+                         uses=("gpu",))
 
     def _work(self, at):
         secs = float(self.dr.sget(self.app.settings,
@@ -6999,8 +7496,9 @@ class CalibrateWindow(tk.Toplevel):
             self.dr.APP,
             f"CRF {crf} will be used for every encode from now on, portable "
             f"rips included." + chr(10) * 2 +
-            "Change it under video.calibrate - 'each' offers this comparison "
-            "per film instead, and 'off' goes back to the metric search.")
+            "Change it with 'Calibrate' on the DVD / Blu-ray tab, under "
+            "Choosing the quality - 'each' offers this comparison per film "
+            "instead, and 'off' goes back to the metric search.")
         self.destroy()
 
 
@@ -7051,7 +7549,12 @@ class RetryWindow(tk.Toplevel):
         ttk.Label(eff, style="Disc.TLabel",
                   text="How long to grind at each bad place:").pack(
             side="left")
-        self.effort_var = tk.StringVar(value="normal")
+        # Starts at the saved video.grind_effort - the same dial, the same
+        # four words - rather than at "normal" whatever the tab says.
+        _saved = str(self.dr.sget(self.app.settings, "video.grind_effort",
+                                  "normal") or "normal").lower()
+        self.effort_var = tk.StringVar(
+            value=_saved if _saved in self.dr.RETRY_EFFORT else "normal")
         self.effort_box = ttk.Combobox(
             eff, textvariable=self.effort_var, state="readonly", width=12,
             values=list(self.dr.RETRY_EFFORT_ORDER))
@@ -7096,12 +7599,16 @@ class RetryWindow(tk.Toplevel):
 
     def _load(self):
         try:
-            base = (self.dr.sget(self.app.settings, "video.out_dir")
-                    or self.dr.sget(self.app.settings, "general.out_dir")
-                    or "~/Videos/Rips")
-            # It ships as "~/Videos/Rips", so this has to expand.
-            self.rows = self.dr.retryable_salvages(
-                Path(str(base)).expanduser()) or []
+            # Both video kinds, once each: a DVD folder can be pinned apart
+            # from the Blu-ray one, and an image of either can need a retry.
+            self.rows = []
+            seen = set()
+            for kind in ("bluray", "dvd"):
+                base = rips_folder(self.dr, self.app.settings, kind)
+                if str(base).lower() in seen:
+                    continue
+                seen.add(str(base).lower())
+                self.rows += self.dr.retryable_salvages(base) or []
         except Exception as e:                                    # noqa: BLE001
             self.rows = []
             self.lbl.configure(text=f"Could not look: {e}")
@@ -7214,10 +7721,218 @@ class RetryWindow(tk.Toplevel):
         self.app._run_bg(
             f"Re-reading {r['name']}", self.dr.retry_and_rebuild,
             self.app.settings, ns, r["iso"], r["map"],
-            bool(self.rebuild_var.get()), rip=True)
+            bool(self.rebuild_var.get()), rip=True, uses=("drive",))
 
 
-class FitWindow(tk.Toplevel):
+class BurnWindow(_PicksFilms, tk.Toplevel):
+    """Make a Blu-ray of a film, and burn it.
+
+    A window rather than a button because the two questions that decide the
+    disc are not ones the settings can answer for a particular film: which
+    player it is for - a 4K film is either an Ultra HD disc for a 4K player or
+    a 1080p one for any player - and which blank it is going on. Both default
+    from the Burning tab, and the plan the engine prints into the activity log
+    says what each choice costs before anything is converted.
+
+    One disc per film, in list order; the engine waits for the next blank
+    between them. Nothing here touches the films: every engine call reads
+    them and writes under burn.out_dir.
+    """
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.dr = app.dr
+        self.title(f"{self.dr.APP} - burn a Blu-ray")
+        self.configure(background=CLR["card"])
+        self.transient(app)
+        self.resizable(False, False)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        sc = app.sc
+        self.files = []
+        s = app.settings
+        self.fmt_var = tk.StringVar(
+            value=str(self.dr.sget(s, "burn.format", "auto")))
+        self.disc_var = tk.StringVar(
+            value=str(self.dr.sget(s, "burn.disc", "auto")))
+        self.iso_var = tk.BooleanVar(value=False)
+        self.verify_var = tk.BooleanVar(
+            value=bool(self.dr.sget(s, "burn.verify", True)))
+
+        # ---- the films
+        card = Card(self, "Films", "Each one becomes its own disc, in this "
+                                   "order. To put two on one disc, join them "
+                                   "first.")
+        card.pack(fill="x", padx=12, pady=(12, 8))
+        b = card.body
+        b.columnconfigure(0, weight=1)
+        self.listbox = tk.Listbox(
+            b, height=5, width=64, activestyle="none", exportselection=False,
+            background=CLR["field"], foreground=CLR["text"],
+            selectbackground=CLR["accent"], selectforeground=CLR["bg"],
+            highlightthickness=0, bd=0)
+        self.listbox.grid(row=0, column=0, sticky="we")
+        picks = ttk.Frame(b, style="Card.TFrame")
+        picks.grid(row=1, column=0, sticky="we", pady=(6, 0))
+        ttk.Button(picks, text="Add films",
+                   command=self.add_files).pack(side="left")
+        ttk.Button(picks, text="Add folder",
+                   command=self.add_folder).pack(side="left", padx=6)
+        ttk.Button(picks, text="Remove",
+                   command=self.remove).pack(side="left", padx=(18, 0))
+        ttk.Button(picks, text="Clear",
+                   command=self.clear).pack(side="left", padx=6)
+
+        # ---- the disc
+        card = Card(self, "The disc")
+        card.pack(fill="x", padx=12, pady=(0, 8))
+        b = card.body
+        b.columnconfigure(1, weight=1)
+        # Their own frame, so the wide note below cannot push the pickers
+        # away from their labels.
+        picks = ttk.Frame(b, style="Card.TFrame")
+        picks.grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(picks, text="Kind", style="Card.TLabel").grid(
+            row=0, column=0, sticky="w", padx=(0, 10))
+        cb = ttk.Combobox(picks, textvariable=self.fmt_var, state="readonly",
+                          width=8,
+                          values=list(self.dr.setting_choices("burn.format")))
+        cb.grid(row=0, column=1, sticky="w")
+        cb.bind("<<ComboboxSelected>>", lambda e: self._notes())
+        ttk.Label(picks, text="Blank", style="Card.TLabel").grid(
+            row=1, column=0, sticky="w", padx=(0, 10), pady=(6, 0))
+        cb = ttk.Combobox(picks, textvariable=self.disc_var,
+                          state="readonly", width=8,
+                          values=list(self.dr.setting_choices("burn.disc")))
+        cb.grid(row=1, column=1, sticky="w", pady=(6, 0))
+        cb.bind("<<ComboboxSelected>>", lambda e: self._notes())
+        self.note_lbl = ttk.Label(b, text="", style="Muted.TLabel",
+                                  justify="left", wraplength=int(520 * sc))
+        self.note_lbl.grid(row=2, column=0, columnspan=2, sticky="w",
+                           pady=(8, 0))
+        c1 = ttk.Checkbutton(b, style=self.app.cb_style,
+                             text="Write the disc image only - burn nothing",
+                             variable=self.iso_var)
+        c1.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        Tip(c1, "The .iso is left in the burn folder. Any burner, this one "
+                "included, can write it later.")
+        c2 = ttk.Checkbutton(b, style=self.app.cb_style,
+                             text="Read the disc back against the image "
+                                  "afterwards",
+                             variable=self.verify_var)
+        c2.grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        Tip(c2, "Byte for byte, the whole disc. About as long again as the "
+                "burn, and the only way to know the disc is the image.")
+        where = self.dr.out_dir_for(app.settings, "burn")
+        ttk.Label(b, text=f"Work and image: {where}", style="Muted.TLabel",
+                  justify="left", wraplength=int(520 * sc)).grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+        foot = ttk.Frame(self, style="TFrame")
+        foot.pack(fill="x", padx=12, pady=(0, 12))
+        self.btn_plan = ttk.Button(foot, text="Show the plan",
+                                   command=lambda: self.start(plan=True))
+        self.btn_plan.pack(side="left")
+        Tip(self.btn_plan,
+            "Says what happens to every track of every film - copied, or "
+            "converted and why - and how much of the disc it fills. Converts "
+            "nothing.")
+        self.btn_go = ttk.Button(foot, text="Make the disc",
+                                 command=lambda: self.start(plan=False))
+        self.btn_go.pack(side="left", padx=8)
+        ttk.Button(foot, text="Close", command=self.close).pack(side="right")
+        self._notes()
+        self._paint()
+
+    def _notes(self):
+        fmt = self.fmt_var.get()
+        text = {
+            "auto": "Ultra HD Blu-ray for a 4K or HDR film, which only a 4K "
+                    "player reads; Blu-ray for anything else.",
+            "bd": "Blu-ray: 1080p, plays on every Blu-ray player. A 4K film "
+                  "is brought down to 1080p, and an HDR one to SDR.",
+            "uhd": "Ultra HD Blu-ray: keeps 4K and HDR. Plays only on a 4K "
+                   "Blu-ray player.",
+        }.get(fmt, "")
+        disc = self.disc_var.get()
+        row = self.dr.burn_disc_named(disc)
+        text += "  " + (f"Aiming at a {row[1]}." if row else
+                        "Aiming at the blank in the burner, or the smallest "
+                        "disc that holds the film.")
+        self.note_lbl.configure(text=text)
+
+    def _add(self, paths):
+        for p in paths:
+            p = Path(p)
+            got = (sorted(q for q in p.iterdir()
+                          if q.suffix.lower() in (".mkv", ".m2ts", ".mp4"))
+                   if p.is_dir() else [p])
+            for q in got:
+                if q.is_file() and str(q) not in self.files:
+                    self.files.append(str(q))
+        self._paint()
+
+    def remove(self):
+        for i in sorted(self.listbox.curselection(), reverse=True):
+            if i < len(self.files):
+                del self.files[i]
+        self._paint()
+
+    def clear(self):
+        self.files = []
+        self._paint()
+
+    def _paint(self):
+        self.listbox.delete(0, "end")
+        for i, f in enumerate(self.files, 1):
+            self.listbox.insert("end", f"  {i}.  {Path(f).name}")
+        state = "normal" if self.files else "disabled"
+        self.btn_plan.configure(state=state)
+        self.btn_go.configure(state=state)
+
+    def start(self, plan=False):
+        if not self.files:
+            return
+        if self.app.worker and self.app.worker.is_alive():
+            messagebox.showinfo(
+                self.dr.APP,
+                f"'{self.app.action or 'Something'}' is still running, so "
+                f"this can't start yet. Stop it or wait for it to finish, "
+                f"then try again.")
+            return
+        iso = bool(self.iso_var.get())
+        if not plan and not iso and not messagebox.askyesno(
+                self.dr.APP,
+                f"Make {len(self.files)} disc(s)?" + chr(10) * 2
+                + "Whatever a player cannot read is converted first, which "
+                  "can take hours for a 4K film. Stopping in the middle of "
+                  "the burn itself ruins the blank."):
+            return
+        # NOT current_letter(): that is the drive the Rip page reads from,
+        # and the burner may be another drive. The engine asks Windows which
+        # drives write Blu-ray, and general.drive still wins when it is set.
+        ns = self.dr._Args(
+            files=list(self.files), burn_format=self.fmt_var.get(),
+            burn_disc=self.disc_var.get(), iso=iso, plan=plan, drive=None,
+            out=None, burn_speed=None,
+            no_verify=not bool(self.verify_var.get()), keep_image=False,
+            yes=True)
+        what = ("Planning the disc" if plan else
+                f"Burning {Path(self.files[0]).stem}"
+                if len(self.files) == 1 else
+                f"Burning {len(self.files)} discs")
+        if not plan:
+            self.close()
+        self.app._run_bg(what, self.dr.cmd_burn, self.app.settings, ns,
+                         rip=not plan,
+                         uses=() if plan else ("gpu", "burn", "drive"))
+
+    def close(self):
+        self.app.burn_win = None
+        self.destroy()
+
+
+class FitWindow(_PicksFilms, tk.Toplevel):
     """Fit a film to a screen: measure it, see it, then encode it.
 
     The three settings this drives live on the DVD/Blu-ray tab, where they are
@@ -7273,7 +7988,11 @@ class FitWindow(tk.Toplevel):
         row = ttk.Frame(b, style="Card.TFrame")
         row.grid(row=0, column=0, sticky="we")
         row.columnconfigure(0, weight=1)
-        ent = ttk.Entry(row, textvariable=self.f_var, width=54)
+        # READ-ONLY: it shows the film, and typing a path into it did
+        # nothing at all - it was never bound (audited 23 Nov). The buttons
+        # below choose.
+        ent = ttk.Entry(row, textvariable=self.f_var, width=54,
+                        state="readonly")
         ent.grid(row=0, column=0, sticky="we")
         picks = ttk.Frame(b, style="Card.TFrame")
         picks.grid(row=1, column=0, sticky="we", pady=(6, 0))
@@ -7402,31 +8121,12 @@ class FitWindow(tk.Toplevel):
     def pick(self):
         got = filedialog.askopenfilename(
             title="Which film?",
-            initialdir=os.path.expanduser(
-                str(self.dr.sget(self.app.settings, "video.out_dir", "~"))),
+            initialdir=str(rips_folder(self.dr, self.app.settings)),
             filetypes=[("Matroska", "*.mkv"),
                        ("Video", "*.mp4 *.m2ts *.ts *.avi *.mov"),
                        ("All files", "*.*")])
         if got:
             self.load(got)
-
-    def add_folder(self):
-        got = filedialog.askdirectory(
-            title="Which folder?",
-            initialdir=os.path.expanduser(
-                str(self.dr.sget(self.app.settings, "video.out_dir", "~"))))
-        if got:
-            self._add([got])
-
-    def add_files(self):
-        got = filedialog.askopenfilenames(
-            title="Which films?",
-            initialdir=os.path.expanduser(
-                str(self.dr.sget(self.app.settings, "video.out_dir", "~"))),
-            filetypes=[("Video", "*.mkv *.mp4 *.m2ts *.ts *.m4v *.avi *.mov"),
-                       ("All files", "*.*")])
-        if got:
-            self._add(list(got))
 
     def _add(self, paths):
         for q in paths:
@@ -7463,22 +8163,7 @@ class FitWindow(tk.Toplevel):
         self.list_lbl.configure(text="Counting...")
         v = dict(dr.sget(self.app.settings, "video"))
         targets = list(self.targets)
-
-        def work():
-            try:
-                todo, skipped = dr.encode_targets(targets, v, True, False)
-                err = None
-            except OSError as e:
-                todo, skipped, err = [], [], str(e)
-            size = 0
-            for q in todo:
-                try:
-                    size += q.stat().st_size
-                except OSError:
-                    pass
-            self.app.ui_q.put(("worklist",
-                               (self, gen, todo, skipped, size, err)))
-        threading.Thread(target=work, daemon=True).start()
+        self._count_off_thread(gen, targets, v, True, False)
 
     def _resolved(self, gen, todo, skipped, size, err):
         if gen != self._resolve_gen:
@@ -7653,7 +8338,13 @@ class FitWindow(tk.Toplevel):
             if made:
                 dr.info("Opening the first one; the rest are beside the film.")
                 open_file(made[0])
-        self.app._run_bg("framing stills", work)
+        # Beside a run, on a thread of its own the way the measuring is:
+        # three frames off a file touch neither the drive nor the encoder,
+        # and the worker would refuse them for the length of the rip.
+        if self.app.worker and self.app.worker.is_alive():
+            threading.Thread(target=work, daemon=True).start()
+        else:
+            self.app._run_bg("framing stills", work)
 
     def encode(self):
         if not self.todo and self.path is None:
@@ -7678,9 +8369,10 @@ class FitWindow(tk.Toplevel):
             return
         s = self._overrides()
         if n > 1:
-            started = self.app._run_bg(
+            started = self.app.run_encode(
                 f"Fit to screen ({n} films)", self.dr.cmd_encode_batch, s,
-                list(self.targets), True, False, None, rip=True)
+                list(self.targets), True, False, None, rip=True,
+                inputs=list(self.targets))
         else:
             # One film goes straight through encode_file rather than through the
             # batch: the batch skips anything that looks like one of our own
@@ -7688,9 +8380,9 @@ class FitWindow(tk.Toplevel):
             # has just chosen by hand - re-fitting a portable copy is a
             # perfectly reasonable thing to ask for.
             path = self.todo[0] if self.todo else self.path
-            started = self.app._run_bg(
+            started = self.app.run_encode(
                 "Fit to screen", lambda: self.dr.encode_file(s, path),
-                rip=True)
+                rip=True, inputs=[path])
         if started:
             self.close()
 
@@ -7704,6 +8396,11 @@ class FitWindow(tk.Toplevel):
 
 class App(tk.Tk):
     _ind_seq = 0                # see _install_check_indicator
+
+    @property
+    def mini_up(self):
+        """Is the strip open? Falsy when it was never opened or has gone."""
+        return self.mini is not None and self.mini.winfo_exists()
 
     def __init__(self, dr, settings):
         super().__init__()
@@ -7738,6 +8435,7 @@ class App(tk.Tk):
         self._blocked_attn = False  # ...and whether that is a surprise
         self._status_hold = 0.0     # a typed-at message keeps the bar this long
         self.fit_win = None
+        self.burn_win = None          # the burn-a-Blu-ray window
         self.retry_win = None         # the retry-missing-parts window
         self.cal_win = None           # the calibrate-quality window
         self.batch_win = None       # ...and the auto-encode one
@@ -7772,6 +8470,12 @@ class App(tk.Tk):
         # 12-a-second poll does not repaint it 12 times a second
         self._bg_headline = None
         self._bg_seen = False        # was there background work last poll
+        # IS THE BACKGROUND JOB THE FOREGROUND, because nothing else is. See
+        # _bg_promoted: an auto-encode started with no rip going is the
+        # thing the person is waiting on, and it gets every surface a rip
+        # would - the Activity card, the bar, the strip, the taskbar button.
+        self._promoted = False
+        self._lane_rows = []         # the helpers' bars - see _paint_lanes
         self._log_history = []      # (hh:mm:ss, raw line, "fg" | "bg")
         self._log_filter = "all"    # see LOG_FILTERS
         self.mini = None            # the pinned strip, when it is showing
@@ -7783,7 +8487,6 @@ class App(tk.Tk):
         # session raises its own banner - see the poll in
         # _echo_progress.
         self._free_seen = 0.0
-        self._was_rip = False
         self._bar_done = False
         self._collapsed = False
 
@@ -7844,7 +8547,6 @@ class App(tk.Tk):
             dpi = float(self.winfo_fpixels("1i"))
         except Exception:
             pass
-        self.dpi = dpi
         self.sc = max(1.0, dpi / 96.0)
         try:
             self.tk.call("tk", "scaling", dpi / 72.0)
@@ -8148,7 +8850,7 @@ class App(tk.Tk):
 
     # -- pinned strip / collapsing ----------------------------------------
     def show_mini(self, remember=True):
-        if self.mini is not None and self.mini.winfo_exists():
+        if self.mini_up:
             return
         self.mini = MiniMonitor(self)
         if remember:
@@ -8180,7 +8882,7 @@ class App(tk.Tk):
             self.uncollapse()
 
     def toggle_mini(self):
-        if self.mini is not None and self.mini.winfo_exists():
+        if self.mini_up:
             self.hide_mini()
         else:
             self.show_mini()
@@ -8206,14 +8908,14 @@ class App(tk.Tk):
         self.dr.sset(self.settings, "general.mini_monitor_pos", "")
         self.dr.sset(self.settings, "general.mini_monitor_width", 0)
         self.dr.sset(self.settings, "general.mini_monitor_height", 0)
-        if self.mini is not None and self.mini.winfo_exists():
+        if self.mini_up:
             self.mini.set_docked(docked)
 
     def reset_mini_geometry(self):
         self.dr.sset(self.settings, "general.mini_monitor_pos", "")
         self.dr.sset(self.settings, "general.mini_monitor_height", 0)
         self._save_setting("general.mini_monitor_width", 0)
-        if self.mini is not None and self.mini.winfo_exists():
+        if self.mini_up:
             self.mini._place()
             self.mini.reshape(force=True)
 
@@ -8221,7 +8923,7 @@ class App(tk.Tk):
         """How much the strip shows, from its own menu."""
         self._save_setting("general.mini_monitor_detail", level)
         self.detail_var.set(level)
-        if self.mini is not None and self.mini.winfo_exists():
+        if self.mini_up:
             self.mini.reshape(force=True)
 
     def repaint_mini(self):
@@ -8241,6 +8943,10 @@ class App(tk.Tk):
             if self._paint_bg_strip():
                 return
             self.mini._bg_view = False
+        if self._promoted and not (self._asking or self._blocked_attn
+                                   or self._off_at):
+            if self._paint_bg_strip(as_fg=True):
+                return
         if self._asking or self._blocked_attn:
             self.mini.unstall()         # so the layout is rebuilt for this size
             self._paint_asking()
@@ -8272,6 +8978,58 @@ class App(tk.Tk):
                            stage=self._doing_line())
         else:
             self._idle_line()
+
+    def start_auto_rip(self):
+        """What the Auto-rip window's Start does, without the window: for
+        gui --auto-rip. Same checks, same run.
+
+        THE SPEED CHECK OFF THE WINDOW'S THREAD, AND SAID RATHER THAN ASKED.
+        Found in review 23 Nov: this ran at 3 s, half a second after the
+        warm-up of the hardware probe began, so the probe's cache was usually
+        cold and speed_ok ran its own test encodes (and gpu_present's query)
+        on the Tk thread - the window frozen for seconds at start-up. And
+        when the GPU was parked, speed_ok put up a yes/no box: a relaunch
+        left to auto-rip unattended sat on it until somebody came back. A
+        command-line auto-rip is already the answer to "start anyway", so
+        the warning goes in the log.
+        """
+        if self.worker and self.worker.is_alive():
+            # Said: this used to return without a word.
+            self._log_line(f"  [!] Auto-rip was asked for, but "
+                           f"'{self.action}' is running - press Auto-rip "
+                           f"when it ends.")
+            return False
+        if not self.need_out_dir("Auto-rip"):
+            return False
+        box = {}
+
+        def check():
+            try:
+                box["why"] = self.dr.hw_warning(self.settings)
+            except Exception:                                    # noqa: BLE001
+                box["why"] = None   # never block a run on this check
+        threading.Thread(target=check, daemon=True,
+                         name="discripper-hwcheck").start()
+
+        def go(tries=0):
+            if self._closing:
+                return
+            # A minute at most: a check that never answers does not hold
+            # the run back.
+            if "why" not in box and tries < 240:
+                self.after(250, lambda: go(tries + 1))
+                return
+            if box.get("why"):
+                self._log_line("  [!] " + str(box["why"]))
+            if self.worker and self.worker.is_alive():
+                self._log_line(f"  [!] Auto-rip was asked for, but "
+                               f"'{self.action}' is running - press "
+                               f"Auto-rip when it ends.")
+                return
+            self._run_bg("Auto-rip", self.dr.auto_rip_loop, self.settings,
+                         rip=True, uses=self._rip_uses(auto=True))
+        go()
+        return True
 
     def speed_ok(self, what="This run"):
         """True to carry on. Asked before an unattended run, not during it.
@@ -8342,7 +9100,7 @@ class App(tk.Tk):
                 self.iconify()
             except tk.TclError:
                 pass
-            if self.mini is not None and self.mini.winfo_exists():
+            if self.mini_up:
                 self.mini.reassert()    # minimising the owner hides it too
             return
         if self.mini is None or not self.mini.winfo_exists():
@@ -8353,7 +9111,7 @@ class App(tk.Tk):
             self.withdraw()
         except tk.TclError:
             pass
-        if self.mini is not None and self.mini.winfo_exists():
+        if self.mini_up:
             self.mini.reassert()    # withdrawing the owner took it down with it
         self._status("In the notification area - click the icon to come back")
 
@@ -8404,7 +9162,7 @@ class App(tk.Tk):
                           command=self.toggle_mini)
         if self.busy:
             m.add_separator()
-            m.add_command(label=f"Stop {(self.action or 'rip').split()[0]}",
+            m.add_command(label=self.stop_label(self.action),
                           command=self.action_stop)
         m.add_separator()
         m.add_command(label="Exit", command=self._on_close)
@@ -8423,6 +9181,20 @@ class App(tk.Tk):
         if self.tray is None or not self.tray.ok:
             return
         app = self.dr.APP
+        if self._promoted:
+            try:
+                st = self.dr.bg_state() or {}
+            except Exception:                                    # noqa: BLE001
+                st = {}
+            what, stage, _label, frac = self._promoted_bits(st)
+            bits = [str(st.get("running") or "working")]
+            if frac is not None:
+                bits.append(f"{frac * 100:.1f}%")
+            if st.get("eta") and st.get("eta") != "--:--":
+                bits.append(f"{st['eta']} left")
+            self.tray.tip(f"{app} - " + "  ".join(bits)
+                          + (f"\n{stage} {what}" if what else ""))
+            return
         if not self.busy:
             self.tray.tip(f"{app} - last rip failed" if self._had_error
                           else f"{app} - no rip in progress")
@@ -8540,6 +9312,16 @@ class App(tk.Tk):
                       self._run_bg(t, f, self.settings))
             ttk.Button(holder, text=label, command=fn).pack(side="left",
                                                             padx=(0, 8))
+        if section == "general":
+            # FROM THE RIP TAB, audited 23 Nov: a switch for testing, which
+            # does not belong under the buttons that rip discs.
+            self.dry_var = tk.BooleanVar(value=bool(self.dr.DRY_RUN))
+            cb = self.dry_cb = ttk.Checkbutton(
+                holder, text="Dry run", variable=self.dry_var,
+                style=self.cb_style, command=self._toggle_dry)
+            cb.pack(side="left", padx=(16, 0))
+            Tip(cb, "Print every external command instead of running it. "
+                    "Nothing touches the disc. Until the window closes.")
         return row + 1
 
     def _about(self):
@@ -8551,15 +9333,14 @@ class App(tk.Tk):
             "Audio CD to FLAC, DVD/Blu-ray to lossless MKV, data disc to a\n"
             "bit-exact image.\n\n"
             f"Config: {dr.CONFIG_PATH}\n"
-            f"Logs:   {(dr.SCRIPT_DIR if dr.portable_mode() else dr.APPDATA_DIR) / 'logs'}\n"
+            f"Logs:   {dr.log_dir()}\n"
             f"Engines: {dr.TOOLS_DIR}")
 
     def _build(self):
-        # These four outlived the menubar: the tray menu reads mini_var, the
-        # strip reads dock_var and detail_var, and set_theme writes theme_var.
-        self.theme_var = tk.StringVar(value=self.theme)
+        # These three outlived the menubar: the tray menu reads mini_var, the
+        # strip reads dock_var and detail_var.
         self.mini_var = tk.BooleanVar(
-            value=self.mini is not None and self.mini.winfo_exists())
+            value=self.mini_up)
         self.dock_var = tk.BooleanVar(
             value=str(self.dr.sget(self.settings, "general.mini_monitor_dock",
                                    "float")).lower() == "taskbar")
@@ -8628,9 +9409,12 @@ class App(tk.Tk):
             rb.pack(side="left", padx=(0, 18))
             Tip(rb, spec["detail"])
             self.mode_btns[name] = rb
+        # Clicking it repaints rather than doing nothing: "Custom" is a
+        # state the settings are in, not one that can be chosen, and a click
+        # left it selected over a card still describing the previous mode.
         self.mode_custom = ttk.Radiobutton(
             row, text="Custom", value="custom", variable=self.mode_var,
-            style="Card.TRadiobutton", command=lambda: None)
+            style="Card.TRadiobutton", command=self._paint_mode)
         self.mode_custom.pack(side="left")
         Tip(self.mode_custom, "The settings no longer match either mode. "
                               "Nothing is wrong with that - pick a mode to go "
@@ -8644,8 +9428,11 @@ class App(tk.Tk):
         self.mode_detail = ttk.Label(b, text="", style="Muted.TLabel",
                                      justify="left",
                                      wraplength=int(820 * self.sc))
-        self.mode_detail.grid(row=2, column=0, columnspan=2, sticky="w",
-                              pady=(4, 0))
+        # NOT ON THE CARD, audited 23 Nov. Portable's detail is thirteen
+        # lines of measurements at the top of the main page, and it is each
+        # mode's tooltip already. The one-line blurb and the warnings below
+        # stay; the paragraph is a hover away. Built and kept up to date so
+        # anything that reads it still can.
         self.mode_note = ttk.Label(b, text="", style="Card.TLabel",
                                    justify="left", foreground=CLR["warn"],
                                    wraplength=int(820 * self.sc))
@@ -8729,18 +9516,21 @@ class App(tk.Tk):
         # output, and two cards to say so cost a line of log each. Only the
         # general output folder - the per-kind ones are a refinement and live on
         # their own tabs.
-        card = Card(p, "Input and output locations")
+        # THE DISC FIRST, audited 23 Nov: the card was called "Input and
+        # output locations" and listed the output first. What is in the drive
+        # is what somebody checks every disc; the folder is set once.
+        card = Card(p, "Disc drive and output folder")
         card.grid(row=r, column=0, sticky="we", padx=2, pady=(0, 10))
         r += 1
         b = card.body
         b.columnconfigure(1, weight=1)
         ttk.Label(b, text="Output folder", style="Card.TLabel").grid(
-            row=0, column=0, sticky="w", padx=(0, 12))
+            row=2, column=0, sticky="w", padx=(0, 12), pady=(8, 0))
         self.out_var = tk.StringVar(
             value=str(self.dr.sget(self.settings, "general.out_dir", "") or ""))
         self.vars["general.out_dir"] = self.out_var
         ent = self.out_entry = ttk.Entry(b, textvariable=self.out_var)
-        ent.grid(row=0, column=1, sticky="we")
+        ent.grid(row=2, column=1, sticky="we", pady=(8, 0))
         for seq in ("<FocusOut>", "<Return>"):
             ent.bind(seq, lambda e: self._set_and_save("general.out_dir",
                                                        self.out_var.get()))
@@ -8754,16 +9544,18 @@ class App(tk.Tk):
             command=lambda: self._browse("general.out_dir", self.out_var))
         # sticky w, or it is centred in a column the drive buttons below have
         # made wide and sits adrift of the box it belongs to
-        self.out_browse.grid(row=0, column=2, padx=0, sticky="w")
+        self.out_browse.grid(row=2, column=2, padx=0, sticky="w",
+                             pady=(8, 0))
         self.out_open = ttk.Button(b, text="Open", command=self._open_out)
-        self.out_open.grid(row=0, column=3, padx=(6, 0), sticky="w")
+        self.out_open.grid(row=2, column=3, padx=(6, 0), sticky="w",
+                           pady=(8, 0))
         Tip(self.out_open, "Open this folder in Explorer.")
 
         # The drive on the line below, with what is in it beside the buttons in
         # a smaller font rather than on two lines of its own. The disc's own
         # description gets a line only when there is one to give.
         ttk.Label(b, text="Disc drive", style="Card.TLabel").grid(
-            row=1, column=0, sticky="w", padx=(0, 12), pady=(8, 0))
+            row=0, column=0, sticky="w", padx=(0, 12))
         self.drive_var = tk.StringVar()
         # WIDE ENOUGH FOR THE WHOLE LINE. At 30 characters even an ordinary
         # entry lost its state - "D:   HL-DT-ST BD-RE BU40N   [disc present]"
@@ -8771,27 +9563,33 @@ class App(tk.Tk):
         # 1 Sep from a screenshot. See _scan_drives for what goes in it.
         self.drive_box = ttk.Combobox(b, textvariable=self.drive_var,
                                       state="readonly", width=46)
-        self.drive_box.grid(row=1, column=1, sticky="w", pady=(8, 0))
+        self.drive_box.grid(row=0, column=1, sticky="w")
         self.drive_box.bind("<<ComboboxSelected>>",
                             lambda e: self.identify_disc())
         bb = ttk.Frame(b, style="Card.TFrame")
-        bb.grid(row=1, column=2, columnspan=2, sticky="e", padx=(10, 0),
-                pady=(8, 0))
+        bb.grid(row=0, column=2, columnspan=2, sticky="e", padx=(10, 0))
         self.disc_title = ttk.Label(bb, text="No disc identified yet",
                                     style="Muted.TLabel", font=self.f_small)
         self.disc_title.pack(side="left", padx=(0, 10))
         self.drive_btns = {}
-        for text, fn in (("Rescan", lambda: self.refresh_drives()),
-                         ("Identify", self.identify_disc),
-                         ("Eject", lambda: self._tray(True)),
-                         ("Close tray", lambda: self._tray(False))):
+        for text, fn, tip in (
+                ("Rescan", lambda: self.refresh_drives(),
+                 "Look for optical drives again - after plugging one in - "
+                 "and then identify the disc in this one."),
+                ("Identify", self.identify_disc,
+                 "Read what is in the drive now: the disc's type, name and "
+                 "size."),
+                ("Eject", lambda: self._tray(True), "Open the tray."),
+                ("Close tray", lambda: self._tray(False),
+                 "Close the tray, for a drive that will not do it itself.")):
             btn = ttk.Button(bb, text=text, command=fn)
             btn.pack(side="left", padx=2)
+            Tip(btn, tip)
             self.drive_btns[text] = btn
         self.disc_sub = ttk.Label(b, text="", style="Muted.TLabel",
                                   justify="left", font=self.f_small,
                                   wraplength=int(900 * self.sc))
-        self.disc_sub.grid(row=2, column=0, columnspan=4, sticky="w",
+        self.disc_sub.grid(row=1, column=0, columnspan=4, sticky="w",
                            pady=(6, 0))
         self._show_disc_sub()
 
@@ -8805,8 +9603,8 @@ class App(tk.Tk):
         self.act_buttons = {}
         specs = [
             ("rip", "Rip this disc", self.action_rip, "TButton",
-             "Rip the disc that is in the drive, using the settings on the "
-             "other tabs."),
+             "Choose how to get the disc in the drive off - a normal rip, an "
+             "image, a salvage - and whether to compress it, then start."),
             ("auto", "Auto-rip", self.action_auto, "TButton",
              "Unattended: identify each disc as it is inserted, rip it the "
              "right way, eject, repeat."),
@@ -8834,35 +9632,37 @@ class App(tk.Tk):
              "Make a film fill a screen: trim the black borders baked into "
              "the picture, and choose what happens where its shape and the "
              "screen's disagree. Measures it, shows you stills, then encodes."),
+            ("burn", "Burn a Blu-ray", self.action_burn, "TButton",
+             "Make a disc a Blu-ray player plays out of a film on the hard "
+             "drive. Only what a player cannot read is converted; a 4K film "
+             "becomes an Ultra HD Blu-ray, or a 1080p disc for any player."),
         ]
-        for i, (key, text, fn, style, tip) in enumerate(specs):
-            btn = ttk.Button(row1, text=text, command=fn, style=style)
+        # TWO ROWS BY WHAT THEY WORK ON, audited 23 Nov: eight equal
+        # buttons in a line put "Burn a Blu-ray" beside "Rip this disc" as if
+        # they were the same kind of thing. The first row needs the disc in
+        # the drive; the second works on films already on this computer, and
+        # most of it can run beside a rip.
+        row2 = ttk.Frame(b, style="Card.TFrame")
+        row2.grid(row=1, column=0, sticky="we", pady=(8, 0))
+        rows = {"rip": row1, "auto": row1, "info": row1, "retry": row1,
+                "autoenc": row2, "fit": row2, "calibrate": row2,
+                "burn": row2}
+        for holder, text in ((row1, "The disc in the drive"),
+                             (row2, "Films on this computer")):
+            ttk.Label(holder, text=text, style="Muted.TLabel",
+                      width=22).pack(side="left")
+        order = ("rip", "auto", "info", "retry",
+                 "autoenc", "fit", "calibrate", "burn")
+        by_key = {s[0]: s for s in specs}
+        for key in order:
+            _k, text, fn, style, tip = by_key[key]
+            btn = ttk.Button(rows[key], text=text, command=fn, style=style)
             btn.pack(side="left", padx=(0, 8))
             Tip(btn, tip)
             self.act_buttons[key] = btn
-
-        row2 = ttk.Frame(b, style="Card.TFrame")
-        row2.grid(row=1, column=0, sticky="we", pady=(10, 0))
-        self.dry_var = tk.BooleanVar(value=bool(self.dr.DRY_RUN))
-        cb = self.dry_cb = ttk.Checkbutton(row2, text="Dry run",
-                                           variable=self.dry_var,
-                                           style=self.cb_style,
-                                           command=self._toggle_dry)
-        cb.pack(side="left")
-        Tip(cb, "Print every external command instead of running it. Nothing "
-                "touches the disc.")
-        ttk.Label(row2, text="   Media type", style="Card.TLabel").pack(side="left")
-        self.mtype_var = tk.StringVar(
-            value=str(self.dr.sget(self.settings, "general.media_type", "auto")))
-        mt = self.mtype_box = ttk.Combobox(
-            row2, textvariable=self.mtype_var, width=10, state="readonly",
-            values=choices_for(self.dr, "general.media_type"))
-        mt.pack(side="left", padx=6)
-        mt.bind("<<ComboboxSelected>>",
-                lambda e: self._set_and_save("general.media_type",
-                                             self.mtype_var.get()))
-        Tip(mt, "auto = identify each disc from what is on it. Anything else "
-                "forces that type; auto-rip deliberately ignores a forced type.")
+        # Dry run and the forced media type are on the General tab now: one
+        # is a test switch, the other something auto-rip ignores, and both
+        # sat under the buttons used every day.
 
         # ---- activity: what is running right now
         self.card_act = Card(p, "Activity")
@@ -9083,6 +9883,15 @@ class App(tk.Tk):
         self.bg_eta = ttk.Label(bgstats, text="", style="Muted.TLabel")
         self.bg_eta.pack(side="right")
         self._bg_shown = False
+
+        # THE PIECES RUNNING BESIDE THE MAIN ONE, a thin bar each: a film's
+        # audio passes during its video pass, the next film's preparation and
+        # the last film's mux in an overlapped batch. Asked for 10 Oct - "real
+        # progress bars for all tasks" - after six minutes of audio sat under
+        # a bar pinned at 100%. Row 4, under both the rip's block and the
+        # background one, and gridded only while there is a row to show.
+        self.lane_area = ttk.Frame(self.card_act.body, style="Card.TFrame")
+        self.lane_area.columnconfigure(0, weight=1)
 
         # ---- log
         card = Card(p, "Activity log")
@@ -9307,7 +10116,8 @@ class App(tk.Tk):
                 cur = dr.sget(self.settings, dotted,
                               dr.sget(dr.DEFAULTS, dotted))
 
-                lbl = ttk.Label(row, text=name.replace("_", " "),
+                _words = name.replace("_", " ")
+                lbl = ttk.Label(row, text=_words[:1].upper() + _words[1:],
                                 style=f"{tag}.TLabel", width=24, anchor="w")
                 lbl.grid(row=0, column=0, sticky="nw", padx=(0, 10))
                 Tip(lbl, f"{dotted}\n\n{helptext}")
@@ -9315,10 +10125,13 @@ class App(tk.Tk):
                 ctrl.grid(row=0, column=1, sticky="w")
                 self._widget_for(ctrl, dotted, cur, tag)
                 if helptext:
-                    d = ttk.Label(row, text=helptext,
+                    # The first sentence; all of it is the label's tooltip,
+                    # and the row's own on hover. See first_sentence.
+                    d = ttk.Label(row, text=first_sentence(helptext),
                                   style=f"{tag}Desc.TLabel", justify="left",
                                   wraplength=int(420 * self.sc))
                     d.grid(row=0, column=2, sticky="w", padx=(14, 0))
+                    Tip(d, helptext)
                 shown += 1
         if not shown:
             ttk.Label(holder, text="Nothing matches that filter.",
@@ -9665,20 +10478,20 @@ class App(tk.Tk):
         elif dotted == "general.mini_monitor_dock":
             docked = str(value).lower() == "taskbar"
             self.dock_var.set(docked)
-            if self.mini is not None and self.mini.winfo_exists():
+            if self.mini_up:
                 self.mini.set_docked(docked)
         elif dotted in ("general.mini_monitor_pos",
                         "general.mini_monitor_width",
                         "general.mini_monitor_height"):
-            if self.mini is not None and self.mini.winfo_exists():
+            if self.mini_up:
                 self.mini._place()
                 self.mini.reshape(force=True)
         elif dotted == "general.mini_monitor_detail":
             self.detail_var.set(str(value).lower())
-            if self.mini is not None and self.mini.winfo_exists():
+            if self.mini_up:
                 self.mini.reshape(force=True)
         elif dotted == "general.mini_monitor_opacity":
-            if self.mini is not None and self.mini.winfo_exists():
+            if self.mini_up:
                 self.mini.set_opacity()
         elif dotted == "general.taskbar_progress":
             if value and self.taskbar is None:
@@ -9800,7 +10613,8 @@ class App(tk.Tk):
     def _probe_tools(self):
         dr = self.dr
         lines = []
-        for name in ("makemkvcon", "cyanrip", "ffmpeg", "ffprobe", "handbrake"):
+        for name in ("makemkvcon", "cyanrip", "ffmpeg", "ffprobe", "handbrake",
+                     "tsmuxer"):
             label = dr.TOOL_EXE.get(name, name)
             try:
                 path = dr.find_tool(name, self.settings)
@@ -9909,7 +10723,8 @@ class App(tk.Tk):
         def go():
             name = dr.sanitize_component(var.get())
             flat = {}
-            for section in ("general", "audio", "video", "data", "alerts"):
+            for section in ("general", "audio", "video", "data", "burn",
+                            "alerts"):
                 for k, v in dr.sget(self.settings, section, {}).items():
                     if v != dr.sget(dr.DEFAULTS, f"{section}.{k}") \
                             and k != "makemkv_key":
@@ -9956,8 +10771,9 @@ class App(tk.Tk):
         # new values off self.settings whenever they are first looked at
         for section in list(self._filled):
             self._fill_section_tab(section)
-        self.mtype_var.set(str(self.dr.sget(self.settings,
-                                            "general.media_type", "auto")))
+        if getattr(self, "mtype_var", None) is not None:
+            self.mtype_var.set(str(self.dr.sget(self.settings,
+                                                "general.media_type", "auto")))
 
     # -- drives / disc ----------------------------------------------------
     def refresh_drives(self, announce=True):
@@ -10011,7 +10827,10 @@ class App(tk.Tk):
             # be logged as.
             aborted = True
         except Exception:
-            self.ui_q.put(("line", "  [X] " + traceback.format_exc()))
+            # Not the run's verdict: a scan can be in flight beside one, and
+            # its crash is the scan's - see _sink_output.
+            self.ui_q.put(("line", ("  [X] " + traceback.format_exc(), "err",
+                                    False)))
         self.ui_q.put(("drives", (drives, vals, announce, aborted)))
 
     def _apply_drives(self, drives, vals, announce, aborted=False):
@@ -10076,7 +10895,7 @@ class App(tk.Tk):
         letter = self.current_letter()
         if letter and not self.busy:
             self._run_bg("identify disc", self._identify_work, letter,
-                         quiet=True)
+                         quiet=True, uses=("drive",))
 
     def _identify_work(self, letter):
         dr = self.dr
@@ -10108,16 +10927,31 @@ class App(tk.Tk):
         letter = self.current_letter()
         if not letter:
             return
-        self.dr.eject_drive(letter, open_tray=open_tray)
-        self._status(("Ejected " if open_tray else "Closed tray on ") + letter + ":")
+        # OFF THE WINDOW'S THREAD. Found in review 23 Nov: eject_drive is MCI
+        # "open ... wait" and "set door ... wait" with no time limit, plus a
+        # PowerShell fallback, so the window froze for the tray's travel at
+        # best - and for as long as the drive liked on one that had stopped
+        # answering, which is exactly when somebody reaches for Eject.
+        self._status(("Ejecting " if open_tray else "Closing the tray on ")
+                     + letter + ":")
+
+        def go():
+            try:
+                self.dr.eject_drive(letter, open_tray=open_tray)
+                msg = (("Ejected " if open_tray else "Closed tray on ")
+                       + letter + ":")
+            except Exception as e:                               # noqa: BLE001
+                msg = f"{letter}: did not answer the tray command ({e})"
+            self.ui_q.put(("status", msg))
+        threading.Thread(target=go, daemon=True,
+                         name="discripper-tray").start()
 
     def _toggle_dry(self):
         self.dr.DRY_RUN = bool(self.dry_var.get())
         self._log_line(f"  * dry run {'ON' if self.dr.DRY_RUN else 'OFF'}")
 
     def _open_logs(self):
-        d = (self.dr.SCRIPT_DIR if self.dr.portable_mode()
-             else self.dr.APPDATA_DIR) / "logs"
+        d = self.dr.log_dir()
         if d.exists():
             os.startfile(str(d))
         else:
@@ -10139,6 +10973,18 @@ class App(tk.Tk):
         self._refresh_log_filter()  # nothing left to filter
 
     # -- actions ----------------------------------------------------------
+    def _one_window(self, attr, cls, refresh=False):
+        """One window per app, raised again if it is already up."""
+        w = getattr(self, attr, None)
+        if w is not None and w.winfo_exists():
+            w.deiconify()
+            w.lift()
+            w.focus_force()
+            if refresh:
+                w.refresh()
+            return
+        setattr(self, attr, cls(self))
+
     def action_rip(self):
         """The options first, then the run - the same shape as auto-rip.
 
@@ -10146,67 +10992,32 @@ class App(tk.Tk):
         and no way to ask for another. A disc already known to be damaged had
         to fail a title rip again before anything else was tried.
         """
-        if self.disc_win is not None and self.disc_win.winfo_exists():
-            self.disc_win.deiconify()
-            self.disc_win.lift()
-            self.disc_win.focus_force()
-            self.disc_win.refresh()
-            return
-        self.disc_win = DiscWindow(self)
+        self._one_window("disc_win", DiscWindow, refresh=True)
 
     def action_auto(self):
         """The options first, then the run - the same shape as auto-encode."""
-        if self.auto_win is not None and self.auto_win.winfo_exists():
-            self.auto_win.deiconify()
-            self.auto_win.lift()
-            self.auto_win.focus_force()
-            self.auto_win.refresh()
-            return
-        self.auto_win = AutoWindow(self)
+        self._one_window("auto_win", AutoWindow, refresh=True)
 
     def action_info(self):
         letter = self.current_letter()
         if letter:
             self._run_bg("Scanning disc", self.dr.cmd_info, self.settings,
-                         letter, rip=True)
+                         letter, rip=True, uses=("drive",))
 
     def action_batch_files(self):
-        if self.batch_win is not None and self.batch_win.winfo_exists():
-            self.batch_win.deiconify()
-            self.batch_win.lift()
-            self.batch_win.focus_force()
-            self.batch_win.refresh()
-            return
-        self.batch_win = BatchWindow(self)
+        self._one_window("batch_win", BatchWindow, refresh=True)
 
     def action_calibrate(self):
-        """One window per app, raised again if it is already up."""
-        w = getattr(self, "cal_win", None)
-        if w is not None and w.winfo_exists():
-            w.deiconify()
-            w.lift()
-            w.focus_force()
-            return
-        self.cal_win = CalibrateWindow(self)
+        self._one_window("cal_win", CalibrateWindow)
 
     def action_retry(self):
-        """One window per app, raised again if it is already up."""
-        w = getattr(self, "retry_win", None)
-        if w is not None and w.winfo_exists():
-            w.deiconify()
-            w.lift()
-            w.focus_force()
-            return
-        self.retry_win = RetryWindow(self)
+        self._one_window("retry_win", RetryWindow)
 
     def action_fit(self):
-        """One window per app, raised again if it is already up."""
-        if self.fit_win is not None and self.fit_win.winfo_exists():
-            self.fit_win.deiconify()
-            self.fit_win.lift()
-            self.fit_win.focus_force()
-            return
-        self.fit_win = FitWindow(self)
+        self._one_window("fit_win", FitWindow)
+
+    def action_burn(self):
+        self._one_window("burn_win", BurnWindow)
 
     def _stop_costs(self):
         """(headline, detail) for the stop confirmation.
@@ -10225,6 +11036,15 @@ class App(tk.Tk):
         where = ""
         if isinstance(frac, (int, float)) and 0 < frac <= 1:
             where = f" It is about {frac * 100:.0f}% through."
+        # FIRST, because the action is named after the film, and a film called
+        # "Rip Van Winkle" would otherwise be given the rip's answer.
+        if act.startswith("burn"):
+            return ("Stop the burn?",
+                    "While the disc is being written, stopping ruins the "
+                    "blank: a BD-R can be written once. Before that - while "
+                    "the film is being converted or laid out - nothing is "
+                    "lost but the time, and the film itself is never "
+                    "touched." + where)
         if "imag" in act or "salvag" in act or "retry" in act:
             return ("Stop the rip?",
                     "Everything read so far is already in the mapfile, so "
@@ -10272,8 +11092,8 @@ class App(tk.Tk):
         # film that finished ten minutes ago.
         if self.dr.BG.pending():
             self._log_line(f"  * {self.dr.BG.pending()} background job(s) are "
-                           f"NOT affected and will carry on. Use their own "
-                           f"Stop beside this one if you want them gone.")
+                           f"NOT affected and will carry on. The Stop at the "
+                           f"right of the strip row stops those.")
         # WHICH WAIT IT IS. A title rip is an external process and dies on
         # terminate(); the imager is this app reading the drive itself, and a
         # read the drive has already accepted has up to ~260 s of firmware
@@ -10432,7 +11252,137 @@ class App(tk.Tk):
         self._refresh_bg()
         return True
 
-    def _run_bg(self, what, fn, *args, rip=False, quiet=False):
+    # Action buttons that stay usable while a run is going - see where a run
+    # greys out the rest.
+    BESIDE_A_RUN = ("autoenc", "fit")
+
+    def _rip_uses(self, auto=False):
+        """What a rip holds: the drive, and the video encoder as well when it
+        will encode in the foreground rather than hand the encode to the
+        background queue - the engine's own rule, background_tail_wanted.
+        An auto-rip with the default tail defers every disc's encode, so it
+        holds only the drive, and an encode started beside it queues behind
+        whichever disc is being encoded; a single rip with compress on
+        encodes as part of the rip, so it holds the encoder too."""
+        s = self.settings
+        try:
+            if not self.dr.sget(s, "video.compress", False):
+                return ("drive",)
+            if self.dr.background_tail_wanted(s, unattended=auto):
+                return ("drive",)
+        except Exception:                                        # noqa: BLE001
+            pass
+        return ("drive", "gpu")
+
+    def encode_clash(self, inputs=()):
+        """Why an encode cannot run beside what the window is doing now, or
+        "" when it can.
+
+        ASKED FOR 22 Nov: "make it so that background tasks (encoding) can be
+        started and carried out if the currently running foreground task will
+        not interfere with it". An encode needs the video encoder - one
+        engine here, and two encodes on it measured as halving each other -
+        and its own file; it does not need the disc drive at all. So a rip,
+        a salvage, a scan or an auto-rip leaves it alone, and the things that
+        do not are a foreground run that encodes (calibrating, fitting, a
+        burn's conversion), a burn writing a disc, and an input that is the
+        film being ripped or on the drive being read.
+        """
+        if not (self.worker and self.worker.is_alive()):
+            return ""
+        uses = getattr(self, "fg_uses", frozenset())
+        for p in inputs or ():
+            s = str(p)
+            # The numbered "STAGING 2" folders too - see in_staging.
+            if self.dr.in_staging(s):
+                return (f"{Path(s).name} is the film being ripped, and it is "
+                        f"not finished")
+            if "drive" in uses and _on_optical(s):
+                return f"{Path(s).name} is on the disc drive being read"
+        if "burn" in uses:
+            return "it is writing a disc, and a burn must not be kept waiting"
+        if "gpu" in uses:
+            return ("it is encoding, and the video encoder does one film at "
+                    "a time")
+        return ""
+
+    def queue_encode_files(self, paths):
+        """gui --encode: an auto-encode of these, queued the way the
+        Auto-encode window's Start queues one - originals kept, films already
+        encoded skipped - and so, through run_encode, behind whatever it would
+        fight with. A path that is not there is said and left out."""
+        targets = [str(p) for p in paths if Path(p).exists()]
+        for p in paths:
+            if not Path(p).exists():
+                self._log_line(f"  [!] Not there, so not queued: {p}")
+        if not targets:
+            return False
+        n = len(targets)
+        return self.run_encode(
+            f"Auto-encode ({n} file{'s' if n != 1 else ''})",
+            self.dr.cmd_encode_batch, self.settings, targets, True, False,
+            None, {}, inputs=targets, queue_always=True)
+
+    def run_encode(self, what, fn, *args, inputs=(), queue_always=False,
+                   rip=False):
+        """Start an encode wherever it will not get in the way. True if it
+        went somewhere.
+
+        With nothing running, on the worker as it always was - unless an
+        encode is already going in the background, where this one waits its
+        turn rather than splitting the encoder with it. Beside a foreground
+        run that leaves it alone, in the background queue straight away.
+        Beside one that does not, queued all the same and started the moment
+        it ends, saying what it is waiting for; refused only when what it
+        would encode is the film still being written.
+        """
+        why = self.encode_clash(inputs)
+        if why and "being ripped" in why:
+            messagebox.showinfo(self.dr.APP,
+                                f"This cannot start yet: {why}. It can be "
+                                f"encoded once the rip has finished with it.")
+            return False
+        busy = bool(self.worker and self.worker.is_alive())
+        if not busy and not queue_always and not self.dr.BG.pending():
+            return self._run_bg(what, fn, *args, rip=rip, uses=("gpu",))
+        if not why:
+            return self.run_in_queue(what, fn, *args)
+        held = self.action
+
+        def gated(*a):
+            told = False
+            while True:
+                # A CLOSED WINDOW IS A STOP. Found in review 23 Nov: closing
+                # with this waiting dropped only the jobs not yet started -
+                # this one counts as started - so the foreground run ended,
+                # the gate opened, and a multi-hour encode began with no
+                # window to show it or stop it, holding the process open.
+                if getattr(self, "_closing", False):
+                    raise self.dr.Cancelled()
+                now = self.encode_clash(inputs)
+                if not now:
+                    break
+                if self.dr.cancel_requested():
+                    raise self.dr.Cancelled()
+                if not told:
+                    self.dr.bg_stage(f"waiting: {now}")
+                    told = True
+                time.sleep(ENCODE_GATE_SECONDS)
+            fn(*a)
+
+        messagebox.showinfo(
+            self.dr.APP,
+            f"{what} is queued, and starts by itself when '{held}' "
+            f"finishes: {why}.")
+        return self.run_in_queue(what, gated, *args)
+
+    def _run_bg(self, what, fn, *args, rip=False, quiet=False, uses=()):
+        """Run fn on the window's worker - the foreground.
+
+        `uses` is what the run holds that an encode beside it would fight
+        over: "drive" (it reads the disc drive), "gpu" (it encodes video),
+        "burn" (it is writing a disc). See encode_clash.
+        """
         if self.worker and self.worker.is_alive():
             messagebox.showinfo(self.dr.APP,
                                 f"'{self.action}' is still running. Stop it "
@@ -10446,6 +11396,7 @@ class App(tk.Tk):
         # whole of the next rip.
         self.dr.reset_read_state()
         self._set_busy(True, what, rip)
+        self.fg_uses = frozenset(uses)
         # An auto-rip is the one run that has gaps in it, and the strip says so
         # while it waits. Asked of the function rather than of the button's
         # label, which is a string and could be renamed out from under this.
@@ -10454,9 +11405,11 @@ class App(tk.Tk):
             self._log_line(f"== {what} ==")
 
         def wrapper():
+            how = ""
             try:
                 fn(*args)
             except self.dr.Cancelled:
+                how = "stopped"
                 self.ui_q.put(("line", "  [!] cancelled"))
                 # THE WHOLE POINT OF CANCELLING CLEANLY. Cancelling a title
                 # rip halfway used to leave "<film> - STAGING - DO NOT TOUCH"
@@ -10466,8 +11419,10 @@ class App(tk.Tk):
                                                      mine_only=True):
                     self.ui_q.put(("line", f"  [!] removed {_p.name}"))
             except KeyboardInterrupt:
+                how = "stopped"
                 self.ui_q.put(("line", "  [!] interrupted"))
             except Exception:
+                how = "failed"
                 self.ui_q.put(("line", "  [X] " + traceback.format_exc()))
                 for _p, _sz in self.dr.clean_scratch("the run failed",
                                                      mine_only=True):
@@ -10477,6 +11432,7 @@ class App(tk.Tk):
                 # this way vanished without a line anywhere - which is how a
                 # retry came to go silent after "Phase 1 of 4". Say it, then
                 # let it go.
+                how = "failed"
                 self.ui_q.put(("line", "  [X] the run exited: "
                                + traceback.format_exc()))
                 raise
@@ -10489,14 +11445,68 @@ class App(tk.Tk):
                 # next run is not enough, because the queries in between (drive
                 # scan, eject, engine probe) are not runs.
                 self.dr.clear_cancel()
-                self.ui_q.put(("done", what))
+                self.ui_q.put(("done", (what, how)))
         self.worker = threading.Thread(target=wrapper, daemon=True)
         self.worker.start()
         return True
 
+    @staticmethod
+    def stop_label(what):
+        """The Stop button's words for a run, the same on the button and the
+        tray menu. It lowercased the first word on one and not the other, and
+        "Backing up disc" came out as "Stop backing"."""
+        words = str(what or "").split()
+        if not words:
+            return "Stop"
+        if words[0].lower() == "backing" and len(words) > 1:
+            return "Stop backing up"
+        return f"Stop {words[0].lower()}"
+
+    def _say_ended(self, what, how=""):
+        """How the run that just ended went, where the eye goes first.
+
+        The card used to say "Idle / Nothing is running." after every run,
+        failed ones included, while the status bar and the strip said
+        "1 failed" (audited 23 Nov). It says it too now, until the next run.
+        """
+        word = how or "finished"
+        self._status(f"{what} {word}")
+        if self.dr.BG.pending():
+            return              # the waiting-on-the-background line stays
+        failed = (how == "failed")
+        try:
+            summary = self._run_summary() if self._ran.get("done", 0) + \
+                self._ran.get("failed", 0) > 1 else ""
+        except Exception:                                    # noqa: BLE001
+            summary = ""
+        try:
+            self.act_sub.configure(
+                text=f"Last: {what} {word}" + (f" - {summary}" if summary
+                                               else "") + ".",
+                foreground=CLR["err"] if failed else "")
+            if failed:
+                self.act_dot.configure(foreground=CLR["err"])
+        except tk.TclError:
+            pass
+
     def _set_busy(self, busy, what=None, rip=False):
         self.busy = busy
         self._between = False
+        # A run taking the foreground takes it from a promoted background
+        # job too; _refresh_bg puts the job back in the violet block, and
+        # promotes it again when this run ends. The batch's figures come off
+        # the main bar now rather than at the rip's first report.
+        if self._promoted:
+            self._tb_promoted = "unset"
+            try:
+                self.prog_bar.set(0)
+                for w in (self.lbl_pct, self.lbl_bytes, self.lbl_left,
+                          self.lbl_eta, self.prog_header):
+                    w.configure(text="")
+                self._paint_total(None)
+            except (AttributeError, tk.TclError):
+                pass
+        self._promoted = False
         if busy:
             self._ran = {"done": 0, "failed": 0}
             # kept past the end of the run, so the line afterwards can name what
@@ -10509,14 +11519,19 @@ class App(tk.Tk):
             self._clear_stall()
         if not busy:
             self._auto = False
-        if busy:
-            self._was_rip = rip         # so 'done' knows whether to celebrate
         self.action = what if busy else None
         self.action_started = __import__("time").time() if busy else 0.0
         self.disc_started = self.action_started
         self._disc_key = None
-        for b in self.act_buttons.values():
-            b.configure(state="disabled" if busy else "normal")
+        # THE ENCODING WINDOWS STAY OPEN TO A RUN. Reported 22 Nov: with
+        # compress on, nothing could be encoded while a disc was ripping -
+        # every action button went grey with the run, so the windows whose
+        # encodes run_encode places beside it could not even be opened. They
+        # read files, never the drive; what they start waits behind what it
+        # would fight with, and only that.
+        for key, b in self.act_buttons.items():
+            b.configure(state="disabled" if (busy and key not in
+                                             self.BESIDE_A_RUN) else "normal")
         # Everything that decides what a run does is frozen while one is
         # running. Changing the mode or the output folder halfway through does
         # not change the run in flight, so offering it is an invitation to
@@ -10530,23 +11545,26 @@ class App(tk.Tk):
             self._had_error = False
             self._bar_done = False
             self.prog_bar.set_done(False)
-            if self.mini is not None and self.mini.winfo_exists():
+            if self.mini_up:
                 self.mini.set_done(False)
             self.act_dot.configure(foreground=CLR["accent"])
             self.act_title.configure(text=what, foreground=CLR["text"])
-            self.act_sub.configure(text="Starting...")
-            self.btn_stop.configure(text=f"Stop {what.split()[0].lower()}")
+            self.act_sub.configure(text="Starting...", foreground="")
+            self.btn_stop.configure(text=self.stop_label(what))
             self.title(f"{self.dr.APP} - {what}")
             self.prog_area.grid()
             if self.taskbar is not None:
                 self.taskbar.set(None)      # working, percentage not known yet
-            if self.mini is not None and self.mini.winfo_exists():
+            if self.mini_up:
                 self.mini.show(what, None, "working", "",
                                stage=self._doing_line())
             if rip and self.dr.sget(self.settings, "general.collapse_on_rip",
                                     False):
                 self.collapse()
         else:
+            # Back to plain "Stop": it kept the last run's verb ("Stop
+            # ripping") greyed out beside "Idle" until the next run.
+            self.btn_stop.configure(text="Stop")
             self.act_dot.configure(foreground=CLR["faint"])
             self.act_title.configure(text="Idle")
             _n = self.dr.BG.pending()
@@ -10571,82 +11589,12 @@ class App(tk.Tk):
                     self.taskbar.clear()
             self._idle_line()
         for win in (getattr(self, "batch_win", None),
-                    getattr(self, "auto_win", None)):
+                    getattr(self, "auto_win", None),
+                    getattr(self, "disc_win", None)):
             if win is not None and win.winfo_exists():
                 win.refresh()           # a finished run frees the Start button
         self._paint_status(force=True)
         self._update_tray_tip()
-
-    # -- theme ------------------------------------------------------------
-    def set_theme(self, name):
-        """Repaint in the other palette and remember the choice.
-
-        ttk styles are global and many are baked in when a widget is created,
-        so the reliable way to switch is to restyle and rebuild - the log is
-        replayed afterwards so nothing on screen is lost."""
-        if name == self.theme:
-            return
-        self.theme = set_palette(name)
-        self.theme_var.set(self.theme)
-        self.dr.sset(self.settings, "general.theme", self.theme)
-        try:
-            self.dr.save_config(self.settings, self.dr.CONFIG_PATH)
-        except OSError as e:
-            self._log_line(f"  [!] could not save theme: {e}")
-        try:
-            tab = self.nb.index(self.nb.select())
-        except tk.TclError:
-            tab = 0
-        history, busy, action = list(self._log_history), self.busy, self.action
-        stats = self._last_stats
-        drive = self.drive_var.get()
-        disc = (self.disc_title.cget("text"), self.disc_sub.cget("text"))
-        # The strip is a Toplevel and so a child of this window: the loop below
-        # takes it with everything else. Note it and put it back in the new
-        # palette afterwards.
-        had_mini = self.mini is not None and self.mini.winfo_exists()
-        self.mini = None
-        for child in list(self.winfo_children()):
-            child.destroy()
-        self.configure(background=CLR["bg"])
-        self.vars.clear()
-        self._filters.clear()
-        self._tabframes.clear()
-        self._filled.clear()
-        self._setup_theme()
-        self._set_icon()
-        self._apply_chrome()
-        self._build()
-        if had_mini:
-            self.show_mini(remember=False)
-        self._log_history = history
-        for entry in history:
-            self._log_line(entry[1], ts=entry[0],
-                           src=(entry[2] if len(entry) > 2 else "fg"))
-        self._refresh_log_filter()
-        self.refresh_drives(announce=False)
-        if drive:
-            self.drive_var.set(drive)
-        self.disc_title.configure(text=disc[0])
-        self.disc_sub.configure(text=disc[1])
-        self._show_disc_sub()
-        if busy:
-            self._set_busy(True, action, rip=True)
-            # a rip pushes an update about once a second, but the bar should not
-            # sit blank and headerless in between
-            if stats:
-                self._show_progress(stats)
-        try:
-            self.nb.select(tab)
-        except tk.TclError:
-            pass
-        # ttk posts <<NotebookTabChanged>> to the queue rather than calling the
-        # binding, so the tab the user is looking at would not be refilled until
-        # the next pass round the event loop - after the prewarm timer below, if
-        # that ever got in first. Refill it here and let the event be the no-op.
-        self._on_tab_changed()
-        self.after(150, self._prewarm)   # the palette changed, so they all rebuild
-        self._status(f"{self.theme.capitalize()} theme")
 
     def _tick_clock(self):
         """Keep an elapsed timer visible, so a quiet stage still looks alive."""
@@ -10656,13 +11604,18 @@ class App(tk.Tk):
             base = self.act_title.cget("text").split("   ·   ")[0]
             self.act_title.configure(text=f"{base}   ·   running {el}")
             # gentle pulse so it is obvious something is in flight
+            # ONLY WHILE IT IS THE PULSE. Amber (waiting for you) and red
+            # (drive wedged) were painted over within the second, so the dot
+            # never once showed either (audited 23 Nov).
             cur = str(self.act_dot.cget("foreground"))
-            self.act_dot.configure(
-                foreground=CLR["accent"] if cur != CLR["accent"] else "#9dbcf5")
+            if cur in (CLR["accent"], "#9dbcf5"):
+                self.act_dot.configure(
+                    foreground=CLR["accent"] if cur != CLR["accent"]
+                    else "#9dbcf5")
         # The taskbar can be moved to another edge, made taller, or set to hide
         # itself, and none of that sends us anything. A docked strip re-checks it
         # on the second that was already ticking.
-        if self.mini is not None and self.mini.winfo_exists():
+        if self.mini_up:
             if self.mini.orphaned():
                 # Explorer restarted and took the strip with it, the taskbar
                 # being its owner. Tk still believes the widget is there, so
@@ -10713,8 +11666,19 @@ class App(tk.Tk):
         # The LEVEL is tagged at the source too, and for a stronger reason: it
         # is what the emitter knew and the text is only what it printed. See
         # say() in the engine for the two faults that came of re-deriving it.
-        self.ui_q.put(("bgline" if self.dr.on_bg_thread() else "line",
-                       (text, level)))
+        if self.dr.on_bg_thread():
+            self.ui_q.put(("bgline", (text, level)))
+            return
+        # AND WHETHER IT IS THE RUN'S. Found in review 23 Nov: a thread that
+        # is neither the run nor the background - Fit's "Show me 3 stills"
+        # beside a rip, the window's own thread - logging an err() made the
+        # RIP end red: failed on the taskbar, "Last: ... failed" on the card.
+        # Its line is shown as it is; only the run's own lines are its
+        # verdict. Helpers of the run are the run - see thread_base.
+        w = self.worker
+        own = bool(w is not None and self.dr.thread_base()
+                   == self.dr.thread_base(w.name))
+        self.ui_q.put(("line", (text, level) if own else (text, level, False)))
 
     def _sink_progress(self, info):
         self.ui_q.put(("prog", info))
@@ -10900,8 +11864,12 @@ class App(tk.Tk):
             words.pop()
         return " ".join(words)
 
-    def _paint_bg_strip(self):
+    def _paint_bg_strip(self, as_fg=False):
         """The background job's own progress, on the whole strip.
+
+        as_fg draws it as THE task rather than the other one - see
+        _bg_promoted: the rip's colours, no view button, and the whole-batch
+        figure where a rip's whole-run figure goes.
 
         The other half of the button: everything the strip can draw, drawn
         from BG_STATE instead of from the rip. It is the same show() the rip
@@ -10963,6 +11931,20 @@ class App(tk.Tk):
             except (TypeError, ValueError, ZeroDivisionError):
                 _rate = ""
         pct = "working" if frac is None else f"{frac * 100:.2f}%"
+        if as_fg:
+            run = st.get("run") if isinstance(st.get("run"), dict) else None
+            _tot = run.get("frac") if run and run.get("total") else None
+            if m.docked:
+                m.show(what, frac, pct, sizes, eta, "", stage, total=_tot,
+                       elapsed=_el, rate=_rate)
+            else:
+                _bits = [x for x in (sizes, eta) if x]
+                if _tot is not None:
+                    _bits.append(f"batch {_tot * 100:.0f}%")
+                m.show(what, frac, pct, "  ·  ".join(_bits),
+                       "  ·  ".join(x for x in (_el, _rate) if x),
+                       str(st.get("out") or ""), stage, total=_tot)
+            return True
         if m.docked:
             m.show(what, frac, pct, sizes, eta, "", stage,
                    elapsed=_el, rate=_rate, bg=True)
@@ -11035,10 +12017,30 @@ class App(tk.Tk):
         m.set_bg_progress(head, frac)
         return True
 
+    def _bg_promoted(self):
+        """Is the background job the only work there is? Then it is drawn as
+        the foreground.
+
+        REPORTED 10 Oct, mid-batch on the dremastered trilogy: Return of the
+        King "is being regarded as a background process". It was one - an
+        auto-encode always goes into the background queue, so that a rip can
+        start while it runs - and the window drew it the way it draws an
+        encode behind a rip: "Idle - Nothing is running", a violet bar further
+        down, a strip with a button to find it. With no rip going it is the
+        thing the person is watching, so it gets the rip's surfaces. A rip
+        starting takes them back and the batch drops to the violet block
+        until the rip is over.
+        """
+        return (not self.busy) and bool(self._bg_pending())
+
     def _refresh_bg(self):
         """The background parenthetical and the detail line, every poll."""
         self._paint_bg_stop()
         self._paint_skip()
+        promote = self._bg_promoted()
+        if promote != self._promoted:
+            self._promoted = promote
+            self._promote_changed(promote)
         note, colour = self._bg_note()
         # A JOB STARTING OR ENDING IS A CHANGE TO THE STRIP, and nothing else
         # would notice. The strip is repainted when the DRIVE reports, and an
@@ -11061,7 +12063,10 @@ class App(tk.Tk):
         # _bg_note returns the COLOUR, not a name - CLR["err"], not "err". A
         # smoke run caught this comparing it against the name, which would have
         # flashed a failed background job green.
-        _show = note if (colour and _quiet) else None
+        # NOT WHILE PROMOTED: the next film is already on the strip as the
+        # main task, and the idle line would paint over it for 25 seconds.
+        # _mark_bg_done's banner still says DONE, for as long as the flash.
+        _show = note if (colour and _quiet and not promote) else None
         if _show != self._bg_headline:
             self._bg_headline = _show
             if _show:
@@ -11069,14 +12074,33 @@ class App(tk.Tk):
             elif _quiet:
                 self._idle_line()       # the flash expired; put the line back
         try:
-            self.act_right.configure(text=note,
-                                     foreground=colour or CLR["accent"])
+            # Promoted, "(background encoding X 16%)" in the corner would be
+            # the main bar described a second time as something else. The
+            # DONE flash, which has a colour, still shows.
+            # A COLOURED FLASH ONLY - DONE, or what failed. The plain
+            # "(background encoding X 45%)" said again what the violet block
+            # under the bar says, and the blue line under the title said it a
+            # third time (audited 23 Nov). One place, the block, describes the
+            # job; this corner announces how it ended.
+            self._configure_if_changed(
+                self.act_right, text=(note if colour else ""),
+                foreground=colour or CLR["accent"])
         except (AttributeError, tk.TclError):
             pass
         try:
             st = self.dr.bg_state()
             n = self.dr.BG.pending()
         except Exception:                                        # noqa: BLE001
+            return
+        self._paint_lanes()
+        if promote:
+            self._paint_promoted(st, n)
+            # The violet block, its line and the detached strip's second bar
+            # all describe this same job, which the main surfaces now carry.
+            if self.act_bg.winfo_ismapped():
+                self.act_bg.pack_forget()
+            self._paint_bg_bar(st, False)
+            self._paint_bg_block(st, 0)
             return
         # THE STRIP, WHILE IT IS DESCRIBING THIS JOB RATHER THAN THE RIP.
         # Nothing else repaints it then - the foreground's own progress reports
@@ -11095,16 +12119,234 @@ class App(tk.Tk):
                 self.act_bg.pack_forget()
             self._paint_bg_bar(st, False)
             return
-        what = st.get("what") or st.get("running") or st.get("label") or ""
-        stage = st.get("stage") or "working on"
-        frac = st.get("frac")
-        pct = f" {frac * 100:.0f}%" if isinstance(frac, float) else ""
-        more = f" (+{n - 1} queued)" if n > 1 else ""
-        self.act_bg.configure(
-            text=f"in the background: {stage} {what}{pct}{more}")
-        if not self.act_bg.winfo_ismapped():
-            self.act_bg.pack(anchor="w", pady=(1, 0))
+        # NOT the line under the title any more: the violet block below says
+        # this, with a bar, and the two side by side read as two jobs.
+        if self.act_bg.winfo_ismapped():
+            self.act_bg.pack_forget()
         self._paint_bg_bar(st, True)
+
+    def _promote_changed(self, on):
+        """Hand the foreground surfaces to the background job, or take them
+        back. Painting them is _paint_promoted's; this is the setup."""
+        m = self.mini if self.mini_up else None
+        self._tb_promoted = "unset"
+        if on:
+            try:
+                self.prog_area.grid()
+                self.act_dot.configure(foreground=CLR["accent"])
+                self.prog_bar.set_done(False)
+                self.prog_bar.set_cells("")
+                self.prog_bar.set_head(None)
+            except (AttributeError, tk.TclError):
+                pass
+            self._bar_done = False
+            if self.taskbar is not None:
+                self.taskbar.state("normal")
+            if m is not None:
+                # NOTHING TO SWITCH BETWEEN any more: the strip's view button
+                # is for a second task, and there is only this one.
+                m._bg_view = False
+                m.set_done(False)
+                m.unstall()
+            self.repaint_mini()
+            return
+        if self.busy:
+            # A run started: _set_busy has already put its own face on every
+            # surface, and the batch goes back to the violet block.
+            return
+        try:
+            self.act_dot.configure(foreground=CLR["faint"])
+            self.act_title.configure(text="Idle")
+            self.act_sub.configure(text="Nothing is running.")
+            self.prog_bar.set(0)
+            for w in (self.lbl_pct, self.lbl_bytes, self.lbl_left,
+                      self.lbl_eta, self.prog_header):
+                w.configure(text="")
+            self._paint_total(None)
+            self.title(f"{self.dr.APP} {self.dr.VERSION}")
+            self.prog_area.grid_remove()
+        except (AttributeError, tk.TclError):
+            pass
+        if self.taskbar is not None:
+            self.taskbar.clear()
+        self._idle_line()
+        self._update_tray_tip()
+
+    def _promoted_bits(self, st):
+        """(what, stage, label, frac) of the background job, cleaned up."""
+        what = str(st.get("what") or st.get("running")
+                   or st.get("label") or "").strip()
+        stage = str(st.get("stage") or "working on").strip()
+        label = str(st.get("label") or "").strip()
+        frac = st.get("frac")
+        try:
+            frac = None if frac is None else float(frac)
+        except (TypeError, ValueError):
+            frac = None
+        return what, stage, label, frac
+
+    def _paint_promoted(self, st, pending):
+        """The background job on the rip's own surfaces. Every 80 ms, so
+        every write is guarded on what changed."""
+        import time as _t
+        what, stage, label, frac = self._promoted_bits(st)
+        running = str(st.get("running") or what or "Working")
+        started = float(st.get("started") or 0.0)
+        el = (self.dr.human_time(_t.time() - started)
+              if started and _t.time() - started >= 1 else "")
+        more = f"   (+{pending - 1} queued)" if pending > 1 else ""
+        sub = f"{stage} {what}".replace("  ", " ").strip()
+        if label and label.lower() not in sub.lower():
+            sub += f"   ·   {label}"
+        job = dict(st.get("job") or {})
+        try:
+            self._configure_if_changed(
+                self.act_title, text=running + (f"   ·   running {el}"
+                                                if el else "") + more)
+            self._configure_if_changed(self.act_sub, text=sub)
+            _head = self.dr.job_header(job)
+            if _head != getattr(self, "_prog_head", None):
+                self._prog_head = _head
+                self._paint_prog_header()
+            self.prog_bar.set(0.0 if frac is None
+                              else max(0.0, min(1.0, frac)))
+            self._configure_if_changed(
+                self.lbl_pct, text="" if frac is None else f"{frac * 100:.2f}%")
+            done, total = st.get("done"), st.get("total")
+            if done is not None and total:
+                b = self.dr.size_pair(done, total)
+                left = (f"{self.dr.human_size(max(0, total - done))} left"
+                        if total > done else "finishing")
+            elif done:
+                b, left = f"{self.dr.human_size(done)} written", ""
+            else:
+                b, left = "", ""
+            self._configure_if_changed(self.lbl_bytes, text=b)
+            self._configure_if_changed(self.lbl_left, text=left)
+            eta = str(st.get("eta") or "")
+            self._configure_if_changed(
+                self.lbl_eta, text=(f"ETA {eta}" if eta else ""))
+            run = st.get("run")
+            self._paint_total(run, job=job)
+            pct = "" if frac is None else f"{frac * 100:.0f}%  "
+            want = f"{self.dr.APP} - {pct}{running}"
+            if self.title() != want:
+                self.title(want)
+        except (AttributeError, tk.TclError):
+            pass
+        if self.taskbar is not None:
+            _rf = (run or {}).get("frac") if isinstance(run, dict) else None
+            _tb = _rf if _rf is not None else frac
+            # Two COM calls a time, so only when the button would change.
+            _key = None if _tb is None else round(float(_tb), 3)
+            if _key != getattr(self, "_tb_promoted", "unset"):
+                self._tb_promoted = _key
+                self.taskbar.set(_tb)
+        if self._collapsed:
+            self._update_tray_tip()
+        # The strip, unless something with a stronger claim is on it: a
+        # shutdown counting down, or a film's DONE banner mid-blink - the
+        # blink's last step repaints through repaint_mini, which comes back
+        # here.
+        if (self.mini_up and not self._off_at
+                and not getattr(self.mini, "_flash_left", 0)):
+            self._paint_bg_strip(as_fg=True)
+
+    def _paint_lanes(self):
+        """One thin bar per helper - see lane_area. Nothing when there are
+        none, and the rows are made once and kept."""
+        area = getattr(self, "lane_area", None)
+        if area is None:
+            return
+        try:
+            lanes = self.dr.run_lanes()
+        except Exception:                                        # noqa: BLE001
+            lanes = []
+        try:
+            if not lanes:
+                if area.winfo_ismapped():
+                    area.grid_remove()
+                return
+            while len(self._lane_rows) < len(lanes):
+                row = ttk.Frame(area, style="Card.TFrame")
+                row.columnconfigure(0, weight=1)
+                head = ttk.Label(row, text="", style="Muted.TLabel",
+                                 font=self.f_small, anchor="w")
+                head.grid(row=0, column=0, sticky="we")
+                tail = ttk.Label(row, text="", style="Muted.TLabel",
+                                 font=self.f_small)
+                tail.grid(row=0, column=1, sticky="e", padx=(10, 0))
+                bar = ttk.Progressbar(row, maximum=1000,
+                                      style="Total.Horizontal.TProgressbar")
+                bar.grid(row=1, column=0, columnspan=2, sticky="we",
+                         pady=(2, 0))
+                self._lane_rows.append((row, head, tail, bar))
+            for i, (row, head, tail, bar) in enumerate(self._lane_rows):
+                if i >= len(lanes):
+                    if row.winfo_ismapped():
+                        row.grid_remove()
+                    continue
+                is_bg, name, st = lanes[i]
+                text, right, frac = self._lane_words(name, st)
+                # VIOLET WHEN IT IS THE OTHER TASK'S, as the background block
+                # is: a helper of a batch running behind a rip is that batch.
+                other = is_bg and not self._promoted
+                self._configure_if_changed(
+                    head, text=text,
+                    foreground=CLR["bg_job"] if other else CLR["muted"])
+                self._configure_if_changed(tail, text=right)
+                style = ("Bg.Horizontal.TProgressbar" if other
+                         else "Total.Horizontal.TProgressbar")
+                if str(bar.cget("style")) != style:
+                    bar.configure(style=style)
+                if frac is None:
+                    if str(bar.cget("mode")) != "indeterminate":
+                        bar.configure(mode="indeterminate")
+                        bar.start(30)
+                else:
+                    value = int(max(0.0, min(1.0, frac)) * 1000)
+                    if (str(bar.cget("mode")) != "determinate"
+                            or float(str(bar.cget("value"))) != value):
+                        bar.stop()
+                        bar.configure(mode="determinate", value=value)
+                if not row.winfo_ismapped():
+                    row.grid(row=i, column=0, sticky="we", pady=(6, 0))
+            if not area.winfo_ismapped():
+                area.grid(row=4, column=0, sticky="we", pady=(4, 0))
+        except tk.TclError:
+            pass
+
+    @staticmethod
+    def _lane_role(name):
+        """What a lane is, in words: the engine names them for itself."""
+        name = str(name or "")
+        if name.startswith("audio"):
+            return "Audio"
+        # "cpu" is the CPU lane's job - a 4K HDR encode beside the GPU's
+        # (see the engine's encode_lane) - not a helper of the job above.
+        return {"next": "Next film", "finish": "Finishing",
+                "cpu": "On the CPU"}.get(name, name.capitalize() or "Also")
+
+    def _lane_words(self, name, st):
+        """(line, right-hand figures, fraction) for one helper's row."""
+        stage = str(st.get("stage") or "").strip()
+        what = str(st.get("what") or "").strip()
+        label = str(st.get("label") or "").strip()
+        head = " ".join(x for x in (stage, what) if x) or label or "working"
+        if label and label.lower() not in head.lower():
+            head += f"   ·   {label}"
+        frac = st.get("frac")
+        try:
+            frac = None if frac is None else float(frac)
+        except (TypeError, ValueError):
+            frac = None
+        right = []
+        if frac is not None:
+            right.append(f"{frac * 100:.0f}%")
+        eta = str(st.get("eta") or "")
+        if eta and eta != "--:--":
+            right.append(f"{eta} left")
+        return (f"{self._lane_role(name)}: {head}", "   ".join(right), frac)
 
     def _paint_skip(self):
         """On screen only while the sweep is running.
@@ -11177,14 +12419,27 @@ class App(tk.Tk):
             elif not pending and self._bg_stop_shown:
                 self._bg_stop_shown = False
                 self.btn_bg_stop.pack_forget()
+                # Ready for the next job. A click disabled it, and nothing put
+                # it back: the first background Stop was the last one of the
+                # session (audited 23 Nov).
+                self.btn_bg_stop.configure(state="normal")
             if pending:
+                # AND BACK ON ONCE THE STOP HAS LANDED. Found in review 23
+                # Nov: it came back only when the queue emptied, so a disc's
+                # tail queued while the stopped job was still unwinding kept
+                # the count above nought and the new film had no working
+                # Stop. The flag clears when both lanes have let go - see
+                # BackgroundJobs._lane_idle.
+                if (self.btn_bg_stop.instate(["disabled"])
+                        and not self.dr.BG_CANCEL.is_set()):
+                    self.btn_bg_stop.configure(state="normal")
                 # NAMES THE FILM, because the whole point of the second button
                 # is that it is about a different one from the first.
                 what = str((self.dr.bg_state() or {}).get("what") or "").strip()
                 more = f" +{pending - 1}" if pending > 1 else ""
-                self.btn_bg_stop.configure(
-                    text=(f"Stop {what}{more}" if what
-                          else f"Stop background{more}"))
+                self._configure_if_changed(
+                    self.btn_bg_stop, text=(f"Stop {what}{more}" if what
+                                            else f"Stop background{more}"))
         except tk.TclError:
             pass
 
@@ -11206,9 +12461,24 @@ class App(tk.Tk):
         what = str(st.get("what") or st.get("running") or "the background job")
         stage = str(st.get("stage") or "working on")
         queued = max(0, pending - 1)
+        # BOTH LANES, WHEN BOTH ARE BUSY. Found in review 23 Nov: this named
+        # the GPU lane's film and counted the CPU lane's four-hour 4K encode
+        # as "queued behind it" - and request_bg_cancel stops both.
+        try:
+            _cpu = str(self.dr.BG.cpu_running() or "")
+            _gpu = str(self.dr.BG.running() or "")
+        except Exception:                                        # noqa: BLE001
+            _cpu = _gpu = ""
+        if _cpu and _gpu:
+            queued = max(0, pending - 2)
+            _head = (f"Two encodes are running: '{_gpu}', and '{_cpu}' on "
+                     f"the CPU. Both stop.")
+        else:
+            _head = (f"'{stage} {what}' is running behind '{self.action}'."
+                     if self.busy else f"'{stage} {what}' is running.")
         if not messagebox.askyesno(
                 f"{self.dr.APP} - Stop the background work?",
-                f"'{stage} {what}' is running behind the rip in the drive."
+                _head
                 + (f" {queued} more job(s) are queued behind it." if queued
                    else "")
                 + chr(10) * 2
@@ -11216,7 +12486,8 @@ class App(tk.Tk):
                   "no partial output to resume from. If the lossless remux it "
                   "is encoding FROM has already been deleted, stopping here "
                   "loses that film until the disc is ripped again."
-                + chr(10) * 2 + "The rip in the drive is NOT affected."
+                + (chr(10) * 2 + f"'{self.action}' is NOT affected."
+                   if self.busy else "")
                 + chr(10) * 2 + "Stop the background work?",
                 default="no", icon="warning", parent=self):
             return
@@ -11227,6 +12498,18 @@ class App(tk.Tk):
             self.btn_bg_stop.configure(state="disabled")
         except tk.TclError:
             pass
+
+    @staticmethod
+    def _configure_if_changed(widget, **kw):
+        """widget.configure(**kw), unless it already shows exactly that.
+
+        For the painters on the 80 ms drain, where most passes change nothing:
+        a ttk configure with the value it already has still costs a relayout,
+        measured at 85-390 us a call, against under a microsecond to ask.
+        Asked of the widget rather than remembered, so another writer of the
+        same label cannot leave this believing something stale."""
+        if any(str(widget.cget(k)) != str(v) for k, v in kw.items()):
+            widget.configure(**kw)
 
     def _paint_bg_bar(self, st, running):
         """The background job's own bar, or nothing at all.
@@ -11268,17 +12551,23 @@ class App(tk.Tk):
         head = f"In the background: {stage} {what}".replace("  ", " ")
         if label and label.lower() not in head.lower():
             head += f"   ·   {label}"
-        self.bg_head.configure(
+        self._configure_if_changed(
+            self.bg_head,
             text=head + (f"   (+{queued} queued)" if queued else ""))
         frac = st.get("frac")
         if isinstance(frac, float):
-            try:
-                self.bg_bar.stop()
-            except tk.TclError:
-                pass
-            self.bg_bar.configure(mode="determinate",
-                                  value=int(max(0.0, min(1.0, frac)) * 1000))
-            self.bg_pct.configure(text=f"{frac * 100:.1f}%")
+            value = int(max(0.0, min(1.0, frac)) * 1000)
+            # stop() only on the way out of indeterminate: in determinate mode
+            # nothing here ever starts the animation.
+            if (str(self.bg_bar.cget("mode")) != "determinate"
+                    or float(str(self.bg_bar.cget("value"))) != value):
+                try:
+                    self.bg_bar.stop()
+                except tk.TclError:
+                    pass
+                self.bg_bar.configure(mode="determinate", value=value)
+            self._configure_if_changed(self.bg_pct,
+                                       text=f"{frac * 100:.1f}%")
         else:
             # NOT A ZERO. A job with no fraction is between two passes, not at
             # the beginning of one, and an empty bar says the wrong thing about
@@ -11286,16 +12575,18 @@ class App(tk.Tk):
             if str(self.bg_bar.cget("mode")) != "indeterminate":
                 self.bg_bar.configure(mode="indeterminate")
                 self.bg_bar.start(30)
-            self.bg_pct.configure(text="")
+            self._configure_if_changed(self.bg_pct, text="")
         done, total = st.get("done"), st.get("total")
         if done is not None and total:
-            self.bg_bytes.configure(text=self.dr.size_pair(done, total))
+            text = self.dr.size_pair(done, total)
         elif done:
-            self.bg_bytes.configure(text=f"{self.dr.human_size(done)} written")
+            text = f"{self.dr.human_size(done)} written"
         else:
-            self.bg_bytes.configure(text="")
+            text = ""
+        self._configure_if_changed(self.bg_bytes, text=text)
         eta = str(st.get("eta") or "")
-        self.bg_eta.configure(
+        self._configure_if_changed(
+            self.bg_eta,
             text=("" if not eta or eta == "--:--" else f"{eta} left"))
 
     def _drain(self):
@@ -11303,8 +12594,19 @@ class App(tk.Tk):
         try:
             for _ in range(500):
                 kind, payload = self.ui_q.get_nowait()
-                if kind == "line":
-                    self._log_line(payload[0], level=payload[1])
+                if kind == "line" and isinstance(payload, str):
+                    # A BARE STRING, from this window's own worker wrapper -
+                    # "[!] cancelled", "[X] <traceback>", "[X] the run
+                    # exited". Indexed as (text, level) it was its own first
+                    # two characters, and every one of those lines vanished:
+                    # a run that crashed ended looking clean (audited 23 Nov).
+                    # A crash is the run's verdict; a cancel is not.
+                    self._log_line(payload, level=(
+                        "err" if payload.lstrip().startswith("[X]") else ""))
+                elif kind == "line":
+                    self._log_line(payload[0], level=payload[1],
+                                   verdict=(payload[2] if len(payload) > 2
+                                            else True))
                 elif kind == "bgline":
                     self._log_line(payload[0], src="bg", level=payload[1])
                 elif kind == "prog":
@@ -11315,6 +12617,8 @@ class App(tk.Tk):
                     self._show_disc_sub()
                 elif kind == "drives":
                     self._apply_drives(*payload)
+                elif kind == "status":
+                    self._status(payload)
                 elif kind == "tools":
                     self._apply_tools(payload)
                 elif kind == "tray":
@@ -11349,8 +12653,12 @@ class App(tk.Tk):
                     except tk.TclError:
                         pass
                 elif kind == "done":
+                    what, how = (payload if isinstance(payload, tuple)
+                                 else (payload, ""))
+                    if not how and self._had_error:
+                        how = "failed"
                     self._set_busy(False)
-                    self._status(f"{payload} finished")
+                    self._say_ended(what, how)
                     self.refresh_drives(announce=False)
         except queue.Empty:
             pass
@@ -11421,7 +12729,7 @@ class App(tk.Tk):
     # marker rather than sitting next to it.
     LEVEL_MARKS = {"ok": "[OK]", "warn": "[!]", "err": "[X]", "info": "*"}
 
-    def _log_line(self, text, ts=None, src="fg", level=""):
+    def _log_line(self, text, ts=None, src="fg", level="", verdict=True):
         """Render one line as a normal application log entry.
 
         The engine's console markers ([OK], [!], [X], *) are turned into a small
@@ -11451,7 +12759,7 @@ class App(tk.Tk):
                 del self._log_history[:400]
             # a strip big enough to be showing the log gets it as it happens,
             # rather than only when something else makes it repaint
-            if self.mini is not None and self.mini.winfo_exists():
+            if self.mini_up:
                 self.mini.log_push(ts, raw, src)
             if src == "bg":
                 self._refresh_log_filter()
@@ -11469,7 +12777,11 @@ class App(tk.Tk):
             # about twenty of those itself, two of them for a config save that
             # failed. On a read-only config path, changing a setting mid-rip
             # used to report the RIP as failed.
-            if level == "err" and self.busy:
+            # NOT FROM THE BACKGROUND. A tail encode failing behind a rip
+            # is that film's failure, said on its own line and its own flash;
+            # it made the RIP in the drive end red (audited 23 Nov).
+            # NOR FROM A THREAD THAT IS NOT THE RUN - see _sink_output.
+            if level == "err" and self.busy and src != "bg" and verdict:
                 self._had_error = True
                 if self.taskbar is not None:
                     self.taskbar.state("error")
@@ -11513,8 +12825,11 @@ class App(tk.Tk):
             t.see("end")
 
     # -- progress ---------------------------------------------------------
-    def _paint_total(self, run):
-        """The second bar: how far through the whole pile, not this one file."""
+    def _paint_total(self, run, job=None):
+        """The second bar: how far through the whole pile, not this one file.
+
+        `job` is whose pile: the rip's JOB unless told otherwise - a promoted
+        background batch passes its own, from bg_state()["job"]."""
         if not run or not run.get("total"):
             if self._total_shown:
                 self._total_shown = False
@@ -11530,7 +12845,7 @@ class App(tk.Tk):
             value=frac * 1000,
             style="TotalDone.Horizontal.TProgressbar" if frac >= 0.999
             else "Total.Horizontal.TProgressbar")
-        job = self.dr.JOB
+        job = self.dr.JOB if job is None else job
         unit = str(job.get("unit") or "item").lower()
         bits = [("Whole batch" if unit == "file" else "Whole run")
                 + f" {frac * 100:.0f}%"]
@@ -11611,7 +12926,7 @@ class App(tk.Tk):
             # The numbers are cleared just above, so nothing stale is carried
             # over with the name.
             if self.busy:
-                self.act_sub.configure(text=(label or "working")
+                self.act_sub.configure(text=(progressive(label) or "working")
                                        + step_tail(info))
                 self.title(f"{self.dr.APP} - {self.action}")
             self._echo_progress(info)
@@ -11665,7 +12980,7 @@ class App(tk.Tk):
             # wrong question: the read is one of six things that have to
             # happen, and a bar sitting at 100% while the job carries on looks
             # like a job that has stopped.
-            self.act_sub.configure(text=(label or "working")
+            self.act_sub.configure(text=(progressive(label) or "working")
                                    + step_tail(info))
             self.title(f"{self.dr.APP} - {frac * 100:.0f}%  {self.action}")
         self._echo_progress(info)
@@ -11773,7 +13088,7 @@ class App(tk.Tk):
             self.title(self.dr.APP)
         except tk.TclError:
             pass
-        if self.mini is not None and self.mini.winfo_exists():
+        if self.mini_up:
             self.mini.unstall()
         self._idle_line()
         return True
@@ -11934,7 +13249,7 @@ class App(tk.Tk):
         # has already failed something should keep saying so.
         if self.taskbar is not None and not self._had_error:
             self.taskbar.state("normal")
-        if self.mini is not None and self.mini.winfo_exists():
+        if self.mini_up:
             self.mini.unstall()
 
     def _doing_line(self):
@@ -11969,6 +13284,9 @@ class App(tk.Tk):
         there are no fields to keep to."""
         if self.mini is None or not self.mini.winfo_exists():
             return False
+        if text is None and self._promoted:
+            # NOT IDLE: the background job is the task on the strip.
+            return self._paint_bg_strip(as_fg=True)
         if text is None:
             # A tally is worth saying about a stack and not about one disc: one
             # that worked needs no counting, and one that failed says so on its
@@ -11983,9 +13301,15 @@ class App(tk.Tk):
                 # mid-stack and the only thing it is short of is the next disc.
                 # The tally goes in from the FIRST disc here, because "1 done"
                 # is the whole of what there is to know at that point.
-                text = ("Waiting for the next disc"
-                        + (f" - {self._run_summary()}"
-                           if (ran or self._ran["failed"]) else ""))
+                # THE SAME LINE repaint_mini draws - "Auto-rip - 1 done -
+                # waiting for next item..." - so the strip no longer flips
+                # between two wordings for one state depending on which
+                # painter ran last (audited 23 Nov), and the count waits for
+                # the background the same way.
+                summary = ("" if self.dr.BG.pending()
+                           else self._run_summary())
+                text = (f"{named} - " + (f"{summary} - " if summary else "")
+                        + "waiting for next item...")
             else:
                 text = (f"{named}: {summary}" if summary
                         else ("Last rip failed" if self._had_error
@@ -12020,7 +13344,7 @@ class App(tk.Tk):
             # Not "complete" - the run is not. Just not stalled or failed any
             # more, whatever the last disc did.
             self.taskbar.state("normal")
-        if self.mini is not None and self.mini.winfo_exists():
+        if self.mini_up:
             self.mini.set_done(False)
             self.mini.unstall()
         self._idle_line()
@@ -12054,7 +13378,7 @@ class App(tk.Tk):
             self.taskbar.state("error" if not okay else "normal")
             if okay:
                 self.taskbar.set(1.0)
-        if self.mini is not None and self.mini.winfo_exists():
+        if self.mini_up:
             self.mini.set_done(okay)
             if not self.mini.flash(failed=not okay):
                 self.repaint_mini()     # no blink to wait for the end of
@@ -12076,8 +13400,7 @@ class App(tk.Tk):
         stay - they are the whole point of announcing it - and the message
         takes the strip for exactly as long as they last.
         """
-        self._bg_done_at = __import__("time").time()
-        if self.mini is not None and self.mini.winfo_exists():
+        if self.mini_up:
             # THE WHOLE STRIP, not the parenthetical. Somebody watching a
             # docked strip has no other way to learn the film exists, and
             # "DONE - <film> [AV1].mkv was created" in a footnote field
@@ -12418,7 +13741,7 @@ class App(tk.Tk):
                 self.title(f"{self.dr.APP} - {self.action}")
         except tk.TclError:
             pass
-        if self.mini is not None and self.mini.winfo_exists():
+        if self.mini_up:
             self.mini.unstall()
         self.repaint_mini()
 
@@ -12445,7 +13768,7 @@ class App(tk.Tk):
         if self._off_at:
             left = max(0, int(round(self._off_at - _t.time())))
             tail = (" - double-click the strip to stop it"
-                    if self.mini is not None and self.mini.winfo_exists()
+                    if self.mini_up
                     else "")
             return f"Shutting down in {left} s{tail}"
         if self._asking:
@@ -12454,6 +13777,18 @@ class App(tk.Tk):
             return self._blocked
         _bg, _c = self._bg_note()
         _tail = f" {_bg}" if _bg else ""
+        if self._promoted:
+            try:
+                st = self.dr.bg_state() or {}
+            except Exception:                                    # noqa: BLE001
+                st = {}
+            what, stage, label, frac = self._promoted_bits(st)
+            bits = [f"{frac * 100:.0f}%"] if frac is not None else []
+            bits.append(" ".join(x for x in (stage, what) if x))
+            if st.get("eta") and st.get("eta") != "--:--":
+                bits.append(f"ETA {st['eta']}")
+            return (str(st.get("running") or "Working") + " - "
+                    + "  ".join(b for b in bits if b))
         if not self.busy:
             summary = self._run_summary()
             if summary:
@@ -12473,7 +13808,11 @@ class App(tk.Tk):
             return f"{head} - {self.dr.DRIVE_WEDGED_MSG}"
         if self._stalled:
             mins = max(1, int((_t.time() - (self._moved_at or _t.time())) // 60))
-            return f"{head} - no progress detected in {mins} min" + _tail
+            # THE STRIP'S WORDS. "No progress detected" was retired from the
+            # strip as misleading - a drive grinding a bad patch is making
+            # progress, just not visible progress - and the status bar went
+            # on saying it (audited 23 Nov).
+            return f"{head} - reading hard - {mins} min" + _tail
         if self._between:
             summary = self._run_summary()
             return (f"{head} - " + (f"{summary} - " if summary else "")
@@ -12487,7 +13826,7 @@ class App(tk.Tk):
                 # the taskbar and a docked strip actually show - never did. On
                 # a damaged disc the step is the number that says how much is
                 # left; the percentage is about one read.
-                bits.append(str(st["label"]) + step_tail(st))
+                bits.append(progressive(st["label"]) + step_tail(st))
             if st.get("eta"):
                 bits.append(f"ETA {st['eta']}")
             return head + " - " + "  ".join(bits) + _tail
@@ -12508,12 +13847,16 @@ class App(tk.Tk):
 
     # -- shutdown ---------------------------------------------------------
     def _on_close(self):
+        # THE FOREGROUND IS STOPPED AFTER BOTH ANSWERS, not between them: an
+        # encode gated on this run would see it end while the second question
+        # was still up and start - see run_encode's gated.
+        _stop_fg = False
         if self.worker and self.worker.is_alive():
             if not messagebox.askyesno(
                     self.dr.APP,
                     f"'{self.action}' is still running.\n\nStop it and close?"):
                 return
-            self.dr.request_cancel()
+            _stop_fg = True
         # ASKED SEPARATELY, because the answer is different. A background
         # encode is not "the run": the disc it came from is out of the
         # drive and the lossless it is replacing has been deleted or is
@@ -12523,7 +13866,8 @@ class App(tk.Tk):
         # gone and nothing on screen saying why it had not exited.
         _bg = self.dr.BG.pending()
         if _bg:
-            _run = self.dr.BG.running() or "an encode"
+            _run = (self.dr.BG.running() or self.dr.BG.cpu_running()
+                    or "an encode")
             if not messagebox.askyesno(
                     self.dr.APP,
                     f"{_bg} background job(s) are still finishing "
@@ -12537,6 +13881,8 @@ class App(tk.Tk):
                 return
             self.dr.BG.forget_queued()
         self._closing = True
+        if _stop_fg:
+            self.dr.request_cancel()
         for done in list(self.pending_prompts):
             done.set()          # never leave a worker blocked on a dead dialog
         self.dr.OUTPUT_SINK = None
@@ -12571,8 +13917,17 @@ class App(tk.Tk):
         self.destroy()
 
 
-def run(dr, settings):
+def run(dr, settings, encode=None, auto=False):
     enable_dpi_awareness()
     claim_app_identity()        # before the first window, or it does not take
-    App(dr, settings).mainloop()
+    app = App(dr, settings)
+    if encode:
+        # gui --encode: the Auto-encode window's Start, from the command line,
+        # once the window is up and has looked at its drives.
+        app.after(1500, lambda: app.queue_encode_files(encode))
+    if auto:
+        # gui --auto-rip: the Auto-rip window's Start, the same checks first.
+        # After the encode is queued, so the rip's own tails queue behind it.
+        app.after(3000, app.start_auto_rip)
+    app.mainloop()
     return 0
