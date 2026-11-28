@@ -240,7 +240,7 @@ the disc out; `rip.cmd setup` installs the one version this was tested with.
 and the wizard exposes the same ones. You never have to edit a config file.
 
 If you'd rather read them all in one place, [`config.example.toml`](config.example.toml)
-lists all 210 with the same descriptions. It is generated from the engine, so it
+lists all 215 with the same descriptions. It is generated from the engine, so it
 cannot drift. Copy it to `config.toml`, or just run the app — it writes one from
 the same defaults on first start.
 

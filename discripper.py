@@ -55,7 +55,7 @@ from pathlib import Path
 # import on this list is loaded once in the process the user started and again
 # in the one that actually opens the window.
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 APP = "DiscRipper"
 SCRIPT_DIR = Path(__file__).resolve().parent
 TOOLS_DIR = SCRIPT_DIR / "tools"
